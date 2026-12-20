@@ -2,13 +2,13 @@ import type { ProblemDetails } from './types';
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-/** In-memory CSRF token updated from /v1/admin/auth/login and /v1/admin/me. */
+/** In-memory CSRF token updated from `/v1/auth/me`. */
 let csrfToken: string | null = null;
 
 /** Callback invoked when an authenticated request receives 401 Unauthorized. */
 let unauthorizedHandler: (() => void) | null = null;
 
-/** Latest ETag observed per resource path (e.g. `/v1/buckets/bkt_...`). */
+/** Latest ETag observed per resource key (e.g. `fs:/users/alice/doc.pdf`). */
 const etagCache = new Map<string, string>();
 
 export function setCsrfToken(token: string | null): void {
@@ -21,6 +21,12 @@ export function getCsrfToken(): string | null {
 
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler;
+}
+
+export function handleUnauthorized(): void {
+  if (unauthorizedHandler) {
+    unauthorizedHandler();
+  }
 }
 
 export function rememberEtag(key: string, etag: string | null): void {
@@ -78,7 +84,7 @@ export interface RequestOptions {
   headers?: Record<string, string>;
   query?: Record<string, string | number | boolean | undefined | null>;
   signal?: AbortSignal;
-  /** Suppress global 401 session-clear hook (used for login and initial /me check). */
+  /** Suppress global 401 session-clear hook (used for initial /v1/auth/me check). */
   skipUnauthorizedHook?: boolean;
   /** Optional key used to cache returned ETag header. */
   etagKey?: string;
@@ -97,7 +103,7 @@ export function buildQueryString(
   return s ? `?${s}` : '';
 }
 
-async function parseErrorResponse(res: Response): Promise<ProblemDetails> {
+export async function parseErrorResponse(res: Response): Promise<ProblemDetails> {
   const headerReqId = res.headers.get('x-request-id') ?? undefined;
   const contentType = res.headers.get('content-type') ?? '';
 
@@ -179,8 +185,8 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
 
   if (!res.ok) {
     const problem = await parseErrorResponse(res);
-    if (res.status === 401 && !options.skipUnauthorizedHook && unauthorizedHandler) {
-      unauthorizedHandler();
+    if (res.status === 401 && !options.skipUnauthorizedHook) {
+      handleUnauthorized();
     }
     throw new ApiError(problem);
   }

@@ -1,35 +1,44 @@
-import { apiRequest, getCachedEtag } from './client';
+import { apiRequest, buildQueryString } from './client';
 import type {
-  AdminLogoutResponse,
-  AdminMeResponse,
+  AclId,
   AdminUsageResponse,
   ApiKeyDto,
   ApiKeyId,
   AuditLogDto,
-  BucketDto,
-  BucketId,
+  AuthMeResponse,
   CreateApiKeyRequest,
   CreateApiKeyResponse,
-  CreateBucketRequest,
+  CreateDirectoryAclRequest,
+  DeleteNodeResponse,
+  DirectoryAclDto,
   DownloadUrlRequest,
   DownloadUrlResponse,
-  FileDto,
-  FileId,
+  FsListResponse,
+  FsNodeDto,
   HealthResponse,
   JobDto,
+  ListAclsParams,
   ListApiKeysParams,
   ListAuditLogsParams,
-  ListBucketsParams,
-  ListFilesParams,
+  ListFsParams,
   ListJobsParams,
+  ListUsersParams,
+  LogoutResponse,
+  MkdirRequest,
+  MoveNodeRequest,
   OidcConfigResponse,
   PageResponse,
-  PatchBucketRequest,
-  PatchFileRequest,
+  PatchUserRequest,
+  PermissionCheckParams,
+  PermissionCheckResponse,
   UploadCompleteRequest,
+  UploadCompleteResponse,
   UploadId,
   UploadInitRequest,
   UploadInitResponse,
+  UploadSessionDto,
+  UserDto,
+  UserId,
 } from './types';
 
 // ---------------------------------------------------------------------------
@@ -37,199 +46,131 @@ import type {
 // ---------------------------------------------------------------------------
 
 export function getHealthReady(): Promise<HealthResponse> {
-  return apiRequest<HealthResponse>('/health/ready', {
-    skipUnauthorizedHook: true,
-  });
+  return apiRequest<HealthResponse>('/health/ready', { skipUnauthorizedHook: true });
 }
 
 // ---------------------------------------------------------------------------
-// Admin Auth & Telemetry
+// Auth (OIDC-only for both admin and member)
 // ---------------------------------------------------------------------------
 
 export function getOidcConfig(): Promise<OidcConfigResponse> {
-  return apiRequest<OidcConfigResponse>('/v1/admin/auth/oidc/config', {
-    skipUnauthorizedHook: true,
-  });
+  return apiRequest<OidcConfigResponse>('/v1/auth/oidc/config', { skipUnauthorizedHook: true });
 }
 
-export function adminLogout(): Promise<AdminLogoutResponse> {
-  return apiRequest<AdminLogoutResponse>('/v1/admin/auth/logout', {
-    method: 'POST',
-    skipUnauthorizedHook: true,
-  });
+export function authMe(): Promise<AuthMeResponse> {
+  return apiRequest<AuthMeResponse>('/v1/auth/me', { skipUnauthorizedHook: true });
 }
 
-export function adminMe(): Promise<AdminMeResponse> {
-  return apiRequest<AdminMeResponse>('/v1/admin/me', {
-    skipUnauthorizedHook: true,
-  });
-}
-
-export function getAdminUsage(): Promise<AdminUsageResponse> {
-  return apiRequest<AdminUsageResponse>('/v1/admin/usage');
-}
-
-export function listAuditLogs(params: ListAuditLogsParams = {}): Promise<PageResponse<AuditLogDto>> {
-  return apiRequest<PageResponse<AuditLogDto>>('/v1/admin/audit-logs', {
-    query: {
-      limit: params.limit ?? 50,
-      cursor: params.cursor,
-    },
-  });
-}
-
-export function listJobs(params: ListJobsParams = {}): Promise<PageResponse<JobDto>> {
-  return apiRequest<PageResponse<JobDto>>('/v1/admin/jobs', {
-    query: {
-      status: params.status || undefined,
-      queue: params.queue || undefined,
-      limit: params.limit ?? 50,
-      cursor: params.cursor,
-    },
-  });
+export function authLogout(): Promise<LogoutResponse> {
+  return apiRequest<LogoutResponse>('/v1/auth/logout', { method: 'POST' });
 }
 
 // ---------------------------------------------------------------------------
-// Buckets
+// Virtual Filesystem (`/v1/fs/*`)
 // ---------------------------------------------------------------------------
 
-export function listBuckets(params: ListBucketsParams = {}): Promise<PageResponse<BucketDto>> {
-  return apiRequest<PageResponse<BucketDto>>('/v1/buckets', {
+export function listFs(params: ListFsParams = {}): Promise<FsListResponse> {
+  return apiRequest<FsListResponse>('/v1/fs/list', {
     query: {
-      limit: params.limit ?? 100,
+      path: params.path || '/',
+      limit: params.limit,
       cursor: params.cursor,
     },
   });
 }
 
-export function getBucket(id: BucketId): Promise<BucketDto> {
-  const path = `/v1/buckets/${encodeURIComponent(id)}`;
-  return apiRequest<BucketDto>(path, { etagKey: path });
+export function statFs(path: string): Promise<FsNodeDto> {
+  return apiRequest<FsNodeDto>('/v1/fs/stat', {
+    query: { path },
+    etagKey: `fs:${path}`,
+  });
 }
 
-export function createBucket(body: CreateBucketRequest): Promise<BucketDto> {
-  return apiRequest<BucketDto>('/v1/buckets', {
+export function mkdirFs(body: MkdirRequest): Promise<FsNodeDto> {
+  return apiRequest<FsNodeDto>('/v1/fs/mkdir', {
     method: 'POST',
     body,
   });
 }
 
-export function patchBucket(
-  id: BucketId,
-  body: PatchBucketRequest,
-  version?: number,
-): Promise<BucketDto> {
-  const path = `/v1/buckets/${encodeURIComponent(id)}`;
-  const ifMatch = getCachedEtag(path, version);
-  return apiRequest<BucketDto>(path, {
-    method: 'PATCH',
+export function moveFs(body: MoveNodeRequest): Promise<FsNodeDto> {
+  return apiRequest<FsNodeDto>('/v1/fs/move', {
+    method: 'POST',
     body,
-    headers: ifMatch ? { 'If-Match': ifMatch } : undefined,
-    etagKey: path,
   });
 }
 
-export function deleteBucket(id: BucketId, version?: number): Promise<void> {
-  const path = `/v1/buckets/${encodeURIComponent(id)}`;
-  const ifMatch = getCachedEtag(path, version);
-  return apiRequest<void>(path, {
+export function deleteFs(path: string, recursive = false): Promise<DeleteNodeResponse> {
+  return apiRequest<DeleteNodeResponse>('/v1/fs', {
     method: 'DELETE',
-    headers: ifMatch ? { 'If-Match': ifMatch } : undefined,
+    query: { path, recursive: recursive ? true : undefined },
   });
 }
 
-// ---------------------------------------------------------------------------
-// Files
-// ---------------------------------------------------------------------------
-
-export function listFiles(params: ListFilesParams = {}): Promise<PageResponse<FileDto>> {
-  return apiRequest<PageResponse<FileDto>>('/v1/files', {
-    query: {
-      bucket_id: params.bucket_id || undefined,
-      prefix: params.prefix || undefined,
-      status: params.status || undefined,
-      limit: params.limit ?? 50,
-      cursor: params.cursor,
-    },
-  });
-}
-
-export function getFile(id: FileId): Promise<FileDto> {
-  const path = `/v1/files/${encodeURIComponent(id)}`;
-  return apiRequest<FileDto>(path, { etagKey: path });
-}
-
-export function patchFile(
-  id: FileId,
-  body: PatchFileRequest,
-  version?: number,
-): Promise<FileDto> {
-  const path = `/v1/files/${encodeURIComponent(id)}`;
-  const ifMatch = getCachedEtag(path, version);
-  return apiRequest<FileDto>(path, {
-    method: 'PATCH',
-    body,
-    headers: ifMatch ? { 'If-Match': ifMatch } : undefined,
-    etagKey: path,
-  });
-}
-
-/** Triggers asynchronous hard deletion (`202 Accepted`). */
-export function deleteFile(id: FileId): Promise<FileDto | undefined> {
-  const path = `/v1/files/${encodeURIComponent(id)}`;
-  return apiRequest<FileDto | undefined>(path, {
-    method: 'DELETE',
-  });
-}
-
-export function createDownloadUrl(
-  id: FileId,
-  body: DownloadUrlRequest = {},
-): Promise<DownloadUrlResponse> {
-  const path = `/v1/files/${encodeURIComponent(id)}/download-url`;
-  return apiRequest<DownloadUrlResponse>(path, {
+export function createDownloadUrl(body: DownloadUrlRequest): Promise<DownloadUrlResponse> {
+  return apiRequest<DownloadUrlResponse>('/v1/fs/download-url', {
     method: 'POST',
     body,
   });
 }
 
+/** Same-origin download URL for small files or browser-triggered downloads. */
+export function buildFsContentUrl(
+  path: string,
+  options: { disposition?: 'attachment' | 'inline'; filename?: string } = {},
+): string {
+  return `/v1/fs/content${buildQueryString({
+    path,
+    disposition: options.disposition,
+    filename: options.filename,
+  })}`;
+}
+
 // ---------------------------------------------------------------------------
-// Uploads (Direct Presigned PUT)
+// Direct Presigned PUT Uploads (`/v1/fs/uploads/*`)
 // ---------------------------------------------------------------------------
 
 export function initUpload(body: UploadInitRequest): Promise<UploadInitResponse> {
-  return apiRequest<UploadInitResponse>('/v1/uploads', {
+  return apiRequest<UploadInitResponse>('/v1/fs/uploads', {
     method: 'POST',
     body,
   });
+}
+
+export function getUpload(uploadId: UploadId): Promise<UploadSessionDto> {
+  return apiRequest<UploadSessionDto>(`/v1/fs/uploads/${encodeURIComponent(uploadId)}`);
 }
 
 export function completeUpload(
   uploadId: UploadId,
   body: UploadCompleteRequest = {},
-): Promise<FileDto> {
-  const path = `/v1/uploads/${encodeURIComponent(uploadId)}/complete`;
-  return apiRequest<FileDto>(path, {
-    method: 'POST',
-    body,
-  });
+): Promise<UploadCompleteResponse> {
+  return apiRequest<UploadCompleteResponse>(
+    `/v1/fs/uploads/${encodeURIComponent(uploadId)}/complete`,
+    {
+      method: 'POST',
+      body,
+    },
+  );
 }
 
-export function abortUpload(uploadId: UploadId): Promise<void> {
-  const path = `/v1/uploads/${encodeURIComponent(uploadId)}`;
-  return apiRequest<void>(path, {
-    method: 'DELETE',
-  });
+export function abortUpload(uploadId: UploadId): Promise<UploadSessionDto> {
+  return apiRequest<UploadSessionDto>(
+    `/v1/fs/uploads/${encodeURIComponent(uploadId)}/abort`,
+    {
+      method: 'POST',
+    },
+  );
 }
 
 // ---------------------------------------------------------------------------
-// API Keys
+// User-Owned API Keys (`/v1/api-keys`)
 // ---------------------------------------------------------------------------
 
 export function listApiKeys(params: ListApiKeysParams = {}): Promise<PageResponse<ApiKeyDto>> {
   return apiRequest<PageResponse<ApiKeyDto>>('/v1/api-keys', {
     query: {
-      limit: params.limit ?? 100,
+      limit: params.limit,
       cursor: params.cursor,
     },
   });
@@ -242,9 +183,89 @@ export function createApiKey(body: CreateApiKeyRequest): Promise<CreateApiKeyRes
   });
 }
 
-export function revokeApiKey(id: ApiKeyId): Promise<void> {
-  const path = `/v1/api-keys/${encodeURIComponent(id)}`;
-  return apiRequest<void>(path, {
+export function revokeApiKey(keyId: ApiKeyId): Promise<void> {
+  return apiRequest<void>(`/v1/api-keys/${encodeURIComponent(keyId)}`, {
     method: 'DELETE',
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Admin Control Plane (`/v1/admin/*`)
+// ---------------------------------------------------------------------------
+
+export function listAdminUsers(params: ListUsersParams = {}): Promise<PageResponse<UserDto>> {
+  return apiRequest<PageResponse<UserDto>>('/v1/admin/users', {
+    query: {
+      limit: params.limit,
+      cursor: params.cursor,
+    },
+  });
+}
+
+export function patchAdminUser(userId: UserId, body: PatchUserRequest): Promise<UserDto> {
+  return apiRequest<UserDto>(`/v1/admin/users/${encodeURIComponent(userId)}`, {
+    method: 'PATCH',
+    body,
+  });
+}
+
+export function listAdminAcls(params: ListAclsParams = {}): Promise<DirectoryAclDto[]> {
+  return apiRequest<DirectoryAclDto[]>('/v1/admin/acls', {
+    query: {
+      path_prefix: params.path_prefix,
+    },
+  });
+}
+
+export function createAdminAcl(body: CreateDirectoryAclRequest): Promise<DirectoryAclDto> {
+  return apiRequest<DirectoryAclDto>('/v1/admin/acls', {
+    method: 'POST',
+    body,
+  });
+}
+
+export function deleteAdminAcl(aclId: AclId): Promise<void> {
+  return apiRequest<void>(`/v1/admin/acls/${encodeURIComponent(aclId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function checkAdminPermission(
+  params: PermissionCheckParams,
+): Promise<PermissionCheckResponse> {
+  return apiRequest<PermissionCheckResponse>('/v1/admin/permissions/check', {
+    query: {
+      user_id: params.user_id,
+      path: params.path,
+    },
+  });
+}
+
+export function getAdminUsage(): Promise<AdminUsageResponse> {
+  return apiRequest<AdminUsageResponse>('/v1/admin/usage');
+}
+
+export function listAuditLogs(
+  params: ListAuditLogsParams = {},
+): Promise<PageResponse<AuditLogDto>> {
+  return apiRequest<PageResponse<AuditLogDto>>('/v1/admin/audit-logs', {
+    query: {
+      limit: params.limit,
+      cursor: params.cursor,
+      resource_type: params.resource_type,
+      resource_id: params.resource_id,
+      resource_path: params.resource_path,
+    },
+  });
+}
+
+export function listJobs(params: ListJobsParams = {}): Promise<PageResponse<JobDto>> {
+  return apiRequest<PageResponse<JobDto>>('/v1/admin/jobs', {
+    query: {
+      status: params.status || undefined,
+      queue: params.queue,
+      limit: params.limit,
+      cursor: params.cursor,
+    },
   });
 }

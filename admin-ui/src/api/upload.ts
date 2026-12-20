@@ -1,5 +1,13 @@
+import {
+  ApiError,
+  buildQueryString,
+  getCsrfToken,
+  handleUnauthorized,
+  parseErrorResponse,
+  toProblemDetails,
+} from './client';
 import { abortUpload, completeUpload, initUpload } from './endpoints';
-import type { BucketId, FileDto, UploadId } from './types';
+import type { FsNodeDto, UploadCompleteResponse, UploadId } from './types';
 
 /** Forbidden browser headers that must never be set manually on XMLHttpRequest. */
 const FORBIDDEN_XHR_HEADERS = new Set([
@@ -27,10 +35,11 @@ export interface DirectPutOptions {
 }
 
 /**
- * Performs a direct browser Presigned PUT to B2 / RustFS using XMLHttpRequest
- * so we can report live upload progress.
+ * Performs a direct browser Presigned PUT to object storage (B2 / RustFS / MinIO)
+ * using XMLHttpRequest so we can report live upload progress.
  *
- * IMPORTANT: Never sets `Content-Length` manually (browsers forbid it).
+ * IMPORTANT: Never sets `Content-Length` manually (browsers forbid it), and never
+ * attaches session cookies or `X-CSRF-Token` to cross-origin storage URLs.
  */
 export function putToPresignedUrl(options: DirectPutOptions): Promise<PresignedPutResult> {
   const { method, url, headers, file, onProgress, signal } = options;
@@ -91,7 +100,7 @@ export function putToPresignedUrl(options: DirectPutOptions): Promise<PresignedP
       cleanup();
       reject(
         new Error(
-          'Direct storage upload failed due to a network or CORS error. Verify bucket CORS allows this origin and PUT method.',
+          'Direct storage upload failed due to a network or CORS error. Verify storage CORS allows this origin and PUT method.',
         ),
       );
     };
@@ -106,39 +115,55 @@ export function putToPresignedUrl(options: DirectPutOptions): Promise<PresignedP
 }
 
 export interface RunDirectUploadParams {
-  bucketId: BucketId;
+  path: string;
   file: File;
-  path?: string;
+  /** Optional explicit MIME type; when omitted, backend infers from `path`. */
+  contentType?: string;
+  /** Defaults to `true` (atomically replaces an existing file at `path`). */
+  overwrite?: boolean;
   ttlSeconds?: number;
+  checksumSha256?: string;
   signal?: AbortSignal;
   onPhase?: (phase: 'initiating' | 'uploading' | 'completing', uploadId?: UploadId) => void;
   onProgress?: (loaded: number, total: number) => void;
 }
 
 /**
- * Full 3-phase direct upload flow:
- * 1. `POST /v1/uploads` -> allocate quota + receive staging presigned PUT URL
+ * Full 3-phase direct VFS upload flow:
+ * 1. `POST /v1/fs/uploads` -> allocate quota + receive staging presigned PUT URL
  * 2. Browser `PUT` directly to `upload.url` (no `Content-Length` header)
- * 3. `POST /v1/uploads/{upload_id}/complete` -> verify, copy to immutable key, commit `ready`
+ * 3. `POST /v1/fs/uploads/{upload_id}/complete` -> verify and promote atomically to `fs_nodes`
  */
-export async function runDirectUpload(params: RunDirectUploadParams): Promise<FileDto> {
-  const { bucketId, file, path, ttlSeconds, signal, onPhase, onProgress } = params;
-  const contentType = file.type && file.type.trim() !== '' ? file.type : 'application/octet-stream';
+export async function runDirectUpload(
+  params: RunDirectUploadParams,
+): Promise<UploadCompleteResponse> {
+  const {
+    path,
+    file,
+    contentType,
+    overwrite = true,
+    ttlSeconds,
+    checksumSha256,
+    signal,
+    onPhase,
+    onProgress,
+  } = params;
+
+  const trimmedType = contentType?.trim() || (file.type?.trim() ? file.type.trim() : undefined);
 
   onPhase?.('initiating');
   const init = await initUpload({
-    bucket_id: bucketId,
-    filename: file.name,
-    path: path?.trim() || undefined,
-    content_type: contentType,
+    path,
     size_bytes: file.size,
+    content_type: trimmedType,
+    overwrite,
     ttl_seconds: ttlSeconds,
-    mode: 'single',
+    checksum_sha256: checksumSha256,
   });
 
   if (init.upload.mode !== 'single') {
     await abortUpload(init.upload_id).catch(() => undefined);
-    throw new Error(`Unsupported upload mode "${init.upload.mode}" in MVP console.`);
+    throw new Error(`Unsupported upload mode "${init.upload.mode}".`);
   }
 
   onPhase?.('uploading', init.upload_id);
@@ -153,7 +178,7 @@ export async function runDirectUpload(params: RunDirectUploadParams): Promise<Fi
       signal,
     });
   } catch (err) {
-    // Best-effort abort so reserved quota is freed promptly on failure/cancel.
+    // Best-effort abort so reserved quota is released promptly on failure/cancel.
     await abortUpload(init.upload_id).catch(() => undefined);
     throw err;
   }
@@ -164,4 +189,67 @@ export async function runDirectUpload(params: RunDirectUploadParams): Promise<Fi
   return completeUpload(init.upload_id, {
     etag: putResult.etag,
   });
+}
+
+export interface PutSmallContentParams {
+  path: string;
+  body: Blob | File | ArrayBuffer;
+  contentType?: string;
+  overwrite?: boolean;
+  checksumSha256?: string;
+  ttlSeconds?: number;
+  signal?: AbortSignal;
+}
+
+/**
+ * 1-step small file upload (`PUT /v1/fs/content`) through the control plane.
+ * Respects `PROXY_UPLOAD_MAX_BYTES` on the server and includes `X-CSRF-Token`.
+ */
+export async function putSmallContent(params: PutSmallContentParams): Promise<FsNodeDto> {
+  const { path, body, contentType, overwrite = true, checksumSha256, ttlSeconds, signal } = params;
+  const query = buildQueryString({
+    path,
+    overwrite,
+    checksum_sha256: checksumSha256,
+    ttl_seconds: ttlSeconds,
+  });
+
+  const headers: Record<string, string> = {
+    Accept: 'application/json, application/problem+json',
+  };
+  if (contentType?.trim()) {
+    headers['Content-Type'] = contentType.trim();
+  } else if (body instanceof File && body.type) {
+    headers['Content-Type'] = body.type;
+  } else {
+    headers['Content-Type'] = 'application/octet-stream';
+  }
+
+  const csrf = getCsrfToken();
+  if (csrf) {
+    headers['X-CSRF-Token'] = csrf;
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(`/v1/fs/content${query}`, {
+      method: 'PUT',
+      headers,
+      credentials: 'include',
+      body,
+      signal,
+    });
+  } catch (err) {
+    throw new ApiError(toProblemDetails(err));
+  }
+
+  if (!res.ok) {
+    const problem = await parseErrorResponse(res);
+    if (res.status === 401) {
+      handleUnauthorized();
+    }
+    throw new ApiError(problem);
+  }
+
+  return (await res.json()) as FsNodeDto;
 }

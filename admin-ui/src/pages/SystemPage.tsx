@@ -1,18 +1,13 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import {
-  Activity,
-  ChevronLeft,
-  ChevronRight,
-  RefreshCw,
-  ScrollText,
-} from 'lucide-react';
+import { Activity, ChevronLeft, ChevronRight, RefreshCw, ScrollText } from 'lucide-react';
 import { listAuditLogs, listJobs } from '@/api/endpoints';
 import type { AuditLogDto, JobDto, JobStatus } from '@/api/types';
 import { formatDateTime, formatRelativeTime } from '@/lib/format';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
+import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import {
@@ -38,13 +33,16 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { ProblemBanner } from '@/components/ProblemBanner';
-import { JobStatusBadge } from '@/components/StatusBadges';
+import { AuditOutcomeBadge, JobStatusBadge } from '@/components/StatusBadges';
 import { EmptyState } from '@/components/EmptyState';
 
 const ALL_VALUE = '__all__';
 
 export function SystemPage() {
   const [auditStack, setAuditStack] = useState<(string | undefined)[]>([undefined]);
+  const [pathFilterInput, setPathFilterInput] = useState('');
+  const [pathFilter, setPathFilter] = useState('');
+
   const [jobsStack, setJobsStack] = useState<(string | undefined)[]>([undefined]);
   const [jobStatusFilter, setJobStatusFilter] = useState<string>(ALL_VALUE);
 
@@ -55,8 +53,13 @@ export function SystemPage() {
   const jobCursor = jobsStack[jobsStack.length - 1];
 
   const auditQuery = useQuery({
-    queryKey: ['audit-logs', auditCursor],
-    queryFn: () => listAuditLogs({ limit: 30, cursor: auditCursor }),
+    queryKey: ['audit-logs', pathFilter, auditCursor],
+    queryFn: () =>
+      listAuditLogs({
+        limit: 30,
+        cursor: auditCursor,
+        resource_path: pathFilter || undefined,
+      }),
   });
 
   const jobsQuery = useQuery({
@@ -84,7 +87,7 @@ export function SystemPage() {
             </TabsTrigger>
             <TabsTrigger value="jobs">
               <Activity className="size-3.5" />
-              Background Jobs
+              Jobs
             </TabsTrigger>
           </TabsList>
 
@@ -109,9 +112,42 @@ export function SystemPage() {
 
         {/* Audit Logs Tab */}
         <TabsContent value="audit" className="space-y-4">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              setPathFilter(pathFilterInput.trim());
+              setAuditStack([undefined]);
+            }}
+            className="flex flex-wrap items-center gap-2"
+          >
+            <Input
+              value={pathFilterInput}
+              onChange={(e) => setPathFilterInput(e.target.value)}
+              placeholder="Filter by resource_path (e.g. /shared)"
+              className="w-72 font-mono text-xs"
+            />
+            <Button type="submit" variant="outline" size="sm">
+              Filter
+            </Button>
+            {pathFilter && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  setPathFilterInput('');
+                  setPathFilter('');
+                  setAuditStack([undefined]);
+                }}
+              >
+                Clear
+              </Button>
+            )}
+          </form>
+
           {auditQuery.error != null && <ProblemBanner error={auditQuery.error} />}
 
-          <Card className="py-0 overflow-hidden">
+          <Card className="overflow-hidden py-0">
             {auditQuery.isLoading ? (
               <div className="space-y-3 p-5">
                 {Array.from({ length: 6 }).map((_, i) => (
@@ -122,8 +158,8 @@ export function SystemPage() {
               <div className="p-6">
                 <EmptyState
                   icon={ScrollText}
-                  title="No audit events yet"
-                  description="Control-plane mutations (uploads, deletions, API keys, buckets) will appear here."
+                  title="No audit events found"
+                  description="VFS operations, auth events, API key changes, and ACL mutations appear here."
                 />
               </div>
             ) : (
@@ -133,9 +169,9 @@ export function SystemPage() {
                     <TableRow>
                       <TableHead>Time</TableHead>
                       <TableHead>Action</TableHead>
+                      <TableHead>Outcome</TableHead>
                       <TableHead>Actor</TableHead>
-                      <TableHead>Resource</TableHead>
-                      <TableHead>Request ID</TableHead>
+                      <TableHead>Resource Path</TableHead>
                       <TableHead className="text-right">Details</TableHead>
                     </TableRow>
                   </TableHeader>
@@ -150,6 +186,9 @@ export function SystemPage() {
                             {entry.action}
                           </Badge>
                         </TableCell>
+                        <TableCell>
+                          <AuditOutcomeBadge outcome={entry.outcome} />
+                        </TableCell>
                         <TableCell className="text-xs">
                           <span className="font-medium">{entry.actor_type}</span>
                           {entry.actor_id && (
@@ -158,12 +197,9 @@ export function SystemPage() {
                             </span>
                           )}
                         </TableCell>
-                        <TableCell className="text-xs font-mono">
-                          {entry.resource_type}
-                          {entry.resource_id ? `:${entry.resource_id.slice(0, 8)}` : ''}
-                        </TableCell>
-                        <TableCell className="font-mono text-[11px] text-muted-foreground">
-                          {entry.request_id ? entry.request_id.slice(0, 14) : '—'}
+                        <TableCell className="max-w-72 truncate font-mono text-xs">
+                          {entry.resource_path ||
+                            `${entry.resource_type}${entry.resource_id ? `:${entry.resource_id.slice(0, 8)}` : ''}`}
                         </TableCell>
                         <TableCell className="text-right">
                           <Button
@@ -241,7 +277,7 @@ export function SystemPage() {
 
           {jobsQuery.error != null && <ProblemBanner error={jobsQuery.error} />}
 
-          <Card className="py-0 overflow-hidden">
+          <Card className="overflow-hidden py-0">
             {jobsQuery.isLoading ? (
               <div className="space-y-3 p-5">
                 {Array.from({ length: 6 }).map((_, i) => (
@@ -261,11 +297,10 @@ export function SystemPage() {
                 <Table>
                   <TableHeader>
                     <TableRow>
-                      <TableHead>Queue</TableHead>
+                      <TableHead>Job Type / Queue</TableHead>
                       <TableHead>Status</TableHead>
                       <TableHead>Attempts</TableHead>
-                      <TableHead>Run At</TableHead>
-                      <TableHead>Locked By</TableHead>
+                      <TableHead>Updated</TableHead>
                       <TableHead>Last Error</TableHead>
                       <TableHead className="text-right">Payload</TableHead>
                     </TableRow>
@@ -281,12 +316,9 @@ export function SystemPage() {
                           {job.attempts} / {job.max_attempts}
                         </TableCell>
                         <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
-                          {formatRelativeTime(job.run_at)}
+                          {formatRelativeTime(job.updated_at)}
                         </TableCell>
-                        <TableCell className="font-mono text-[11px] text-muted-foreground">
-                          {job.locked_by || '—'}
-                        </TableCell>
-                        <TableCell className="max-w-52 truncate text-xs text-destructive">
+                        <TableCell className="max-w-60 truncate text-xs text-destructive">
                           {job.last_error || '—'}
                         </TableCell>
                         <TableCell className="text-right">
@@ -347,7 +379,10 @@ export function SystemPage() {
       >
         <DialogContent className="sm:max-w-xl">
           <DialogHeader>
-            <DialogTitle className="font-mono text-base">{selectedAudit?.action}</DialogTitle>
+            <DialogTitle className="flex items-center gap-2 font-mono text-base">
+              <span>{selectedAudit?.action}</span>
+              {selectedAudit && <AuditOutcomeBadge outcome={selectedAudit.outcome} />}
+            </DialogTitle>
             <DialogDescription>
               {selectedAudit ? formatDateTime(selectedAudit.created_at) : ''}
             </DialogDescription>
@@ -364,6 +399,12 @@ export function SystemPage() {
                   <span className="font-mono">{selectedAudit.ip || '—'}</span>
                 </div>
                 <div className="col-span-2">
+                  <span className="text-muted-foreground">Resource Path: </span>
+                  <span className="font-mono break-all">
+                    {selectedAudit.resource_path || '—'}
+                  </span>
+                </div>
+                <div className="col-span-2">
                   <span className="text-muted-foreground">Request ID: </span>
                   <span className="font-mono">{selectedAudit.request_id || '—'}</span>
                 </div>
@@ -373,7 +414,7 @@ export function SystemPage() {
                 </div>
               </div>
               <pre className="max-h-72 overflow-auto rounded-lg border bg-muted/40 p-3 font-mono text-xs">
-                {JSON.stringify(selectedAudit.diff ?? {}, null, 2)}
+                {JSON.stringify(selectedAudit.metadata ?? {}, null, 2)}
               </pre>
             </div>
           )}
@@ -409,13 +450,17 @@ export function SystemPage() {
                   <span className="font-mono">{selectedJob.locked_by || '—'}</span>
                 </div>
                 <div className="col-span-2">
+                  <span className="text-muted-foreground">Run At: </span>
+                  <span>{formatDateTime(selectedJob.run_at)}</span>
+                </div>
+                <div className="col-span-2">
                   <span className="text-muted-foreground">Updated: </span>
                   <span>{formatDateTime(selectedJob.updated_at)}</span>
                 </div>
               </div>
 
               {selectedJob.last_error && (
-                <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 font-mono text-destructive break-words">
+                <div className="break-words rounded-lg border border-destructive/40 bg-destructive/10 p-3 font-mono text-destructive">
                   {selectedJob.last_error}
                 </div>
               )}

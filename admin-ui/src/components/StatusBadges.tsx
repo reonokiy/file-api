@@ -1,13 +1,73 @@
-import { CheckCircle2, Globe, Lock, ShieldCheck, Zap, HardDrive } from 'lucide-react';
+import {
+  CheckCircle2,
+  Eye,
+  File,
+  Folder,
+  HardDrive,
+  Lock,
+  PencilLine,
+  ShieldAlert,
+  ShieldCheck,
+  Zap,
+} from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
-import type { DeliveryMode, FileStatus, JobStatus, Role, Visibility } from '@/api/types';
+import type {
+  AuditOutcome,
+  DeliveryMode,
+  JobStatus,
+  NodeKind,
+  NodeStatus,
+  Permission,
+  Role,
+} from '@/api/types';
 
-export function FileStatusBadge({ status }: { status: FileStatus }) {
+export function PermissionBadge({ permission }: { permission: Permission }) {
+  switch (permission) {
+    case 'write':
+      return (
+        <Badge variant="success">
+          <PencilLine className="size-3" />
+          write
+        </Badge>
+      );
+    case 'read':
+      return (
+        <Badge variant="info">
+          <Eye className="size-3" />
+          read
+        </Badge>
+      );
+    case 'none':
+      return (
+        <Badge variant="destructive">
+          <ShieldAlert className="size-3" />
+          none
+        </Badge>
+      );
+  }
+}
+
+export function NodeKindBadge({ kind, isSystem }: { kind: NodeKind; isSystem?: boolean }) {
+  if (kind === 'dir') {
+    return (
+      <Badge variant={isSystem ? 'secondary' : 'outline'} className="font-mono text-[11px]">
+        <Folder className="size-3" />
+        {isSystem ? 'system dir' : 'dir'}
+      </Badge>
+    );
+  }
+  return (
+    <Badge variant="outline" className="font-mono text-[11px] text-muted-foreground">
+      <File className="size-3" />
+      file
+    </Badge>
+  );
+}
+
+export function NodeStatusBadge({ status }: { status: NodeStatus }) {
   switch (status) {
-    case 'ready':
-      return <Badge variant="success">ready</Badge>;
-    case 'pending':
-      return <Badge variant="warning">pending</Badge>;
+    case 'active':
+      return <Badge variant="success">active</Badge>;
     case 'deleting':
       return <Badge variant="destructive">deleting</Badge>;
     case 'deleted':
@@ -28,21 +88,18 @@ export function JobStatusBadge({ status }: { status: JobStatus }) {
   }
 }
 
-export function VisibilityBadge({ visibility }: { visibility: Visibility }) {
-  return visibility === 'public' ? (
-    <Badge variant="info">
-      <Globe className="size-3" />
-      public
-    </Badge>
-  ) : (
-    <Badge variant="secondary">
-      <Lock className="size-3" />
-      private
-    </Badge>
-  );
+export function AuditOutcomeBadge({ outcome }: { outcome: AuditOutcome }) {
+  switch (outcome) {
+    case 'success':
+      return <Badge variant="success">success</Badge>;
+    case 'denied':
+      return <Badge variant="warning">denied</Badge>;
+    case 'error':
+      return <Badge variant="destructive">error</Badge>;
+  }
 }
 
-export function DeliveryBadge({ delivery }: { delivery?: DeliveryMode }) {
+export function DeliveryBadge({ delivery }: { delivery?: DeliveryMode | null }) {
   if (!delivery) return null;
   return delivery === 'cache' ? (
     <Badge variant="success">
@@ -71,15 +128,16 @@ export function ChecksumBadge({ verified }: { verified: boolean }) {
 }
 
 export function RoleBadge({ role }: { role: Role }) {
-  const variant =
-    role === 'owner'
-      ? 'default'
-      : role === 'admin'
-        ? 'info'
-        : role === 'developer'
-          ? 'secondary'
-          : 'outline';
-  return <Badge variant={variant}>{role}</Badge>;
+  return <Badge variant={role === 'admin' ? 'default' : 'secondary'}>{role}</Badge>;
+}
+
+export function SystemLockBadge() {
+  return (
+    <Badge variant="secondary" className="text-[11px]">
+      <Lock className="size-3" />
+      system
+    </Badge>
+  );
 }
 
 export function HealthBadge({ ok, label }: { ok: boolean; label: string }) {

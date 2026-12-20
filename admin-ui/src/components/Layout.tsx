@@ -3,7 +3,6 @@ import { NavLink, useLocation } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
   Activity,
-  Database,
   Files,
   HardDrive,
   KeyRound,
@@ -11,7 +10,10 @@ import {
   LogOut,
   Menu,
   Moon,
+  ShieldCheck,
   Sun,
+  Users,
+  type LucideIcon,
 } from 'lucide-react';
 import { getHealthReady } from '@/api/endpoints';
 import { useAuth } from '@/context/AuthContext';
@@ -22,16 +24,25 @@ import { Separator } from '@/components/ui/separator';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
 import { RoleBadge } from '@/components/StatusBadges';
 
-const NAV_ITEMS = [
-  { to: '/', label: 'Overview', icon: LayoutDashboard, end: true },
+interface NavItem {
+  to: string;
+  label: string;
+  icon: LucideIcon;
+  end: boolean;
+  adminOnly?: boolean;
+}
+
+const NAV_ITEMS: NavItem[] = [
+  { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true, adminOnly: true },
   { to: '/files', label: 'Files', icon: Files, end: false },
+  { to: '/permissions', label: 'Permissions', icon: ShieldCheck, end: false, adminOnly: true },
+  { to: '/users', label: 'Users', icon: Users, end: false, adminOnly: true },
   { to: '/api-keys', label: 'API Keys', icon: KeyRound, end: false },
-  { to: '/buckets', label: 'Buckets', icon: Database, end: false },
-  { to: '/system', label: 'System', icon: Activity, end: false },
+  { to: '/system', label: 'System', icon: Activity, end: false, adminOnly: true },
 ];
 
 function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
-  const { session, logout } = useAuth();
+  const { session, isAdmin, logout } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const healthQuery = useQuery({
     queryKey: ['health-ready'],
@@ -41,6 +52,7 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
   });
 
   const isHealthy = healthQuery.data?.status === 'ok' || healthQuery.data?.status === 'ready';
+  const visibleItems = NAV_ITEMS.filter((item) => !item.adminOnly || isAdmin);
 
   return (
     <div className="flex h-full flex-col bg-sidebar text-sidebar-foreground">
@@ -49,9 +61,9 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
           <HardDrive className="size-4" />
         </div>
         <div className="min-w-0 leading-tight">
-          <div className="text-sm font-semibold tracking-tight truncate">File API</div>
-          <div className="text-[11px] text-muted-foreground truncate">
-            {session?.project_name ?? 'Admin Console'}
+          <div className="truncate text-sm font-semibold tracking-tight">File API</div>
+          <div className="truncate text-[11px] text-muted-foreground">
+            {isAdmin ? 'Admin Console' : 'VFS Workspace'}
           </div>
         </div>
       </div>
@@ -59,7 +71,7 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
       <Separator />
 
       <nav className="flex-1 space-y-1 p-3" aria-label="Primary navigation">
-        {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (
+        {visibleItems.map(({ to, label, icon: Icon, end }) => (
           <NavLink
             key={to}
             to={to}
@@ -87,7 +99,7 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
               className={cn(
                 'size-2 rounded-full',
                 healthQuery.isLoading
-                  ? 'bg-muted-foreground/50 animate-pulse'
+                  ? 'animate-pulse bg-muted-foreground/50'
                   : isHealthy
                     ? 'bg-emerald-500'
                     : 'bg-destructive',
@@ -107,10 +119,10 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
                 <p className="truncate text-xs font-medium">
-                  {session.display_name || session.email}
+                  {session.display_name || session.handle}
                 </p>
-                <p className="truncate text-[11px] text-muted-foreground font-mono">
-                  {session.project_slug}
+                <p className="truncate font-mono text-[11px] text-muted-foreground">
+                  {session.home_path}
                 </p>
               </div>
               <RoleBadge role={session.role} />
@@ -147,40 +159,42 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
 
 const ROUTE_TITLES: Record<string, { title: string; subtitle: string }> = {
   '/': {
-    title: 'Overview',
-    subtitle: 'Quota usage, foyer cache telemetry, queue status, and quick-start snippet.',
+    title: 'Dashboard',
+    subtitle: 'Health, system storage quota, foyer cache metrics, worker jobs, and VFS quickstart.',
   },
   '/files': {
     title: 'Files',
-    subtitle: 'Direct presigned uploads to B2 staging, safe previews, metadata editing, and deletion.',
+    subtitle: 'Virtual filesystem explorer with directory ACLs, direct uploads, and safe preview.',
+  },
+  '/permissions': {
+    title: 'Permissions',
+    subtitle: 'Directory ACL rules, built-in role defaults, and effective permission simulator.',
+  },
+  '/users': {
+    title: 'Users',
+    subtitle: 'OIDC user accounts, roles, activation state, and per-user storage quotas.',
   },
   '/api-keys': {
     title: 'API Keys',
-    subtitle: 'Scoped Bearer credentials with bucket and virtual path prefix restrictions.',
-  },
-  '/buckets': {
-    title: 'Buckets',
-    subtitle: 'Logical bucket policies, size caps, allowed MIME types, TTL, and CORS origins.',
+    subtitle: 'Manage your scoped Bearer credentials intersected with your directory permissions.',
   },
   '/system': {
     title: 'System',
-    subtitle: 'Read-only audit log stream and background PostgreSQL job queue inspection.',
+    subtitle: 'Audit log stream and background PostgreSQL job queue inspection.',
   },
 };
 
 export function Layout({ children }: { children: ReactNode }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const location = useLocation();
-  const meta = ROUTE_TITLES[location.pathname] ?? ROUTE_TITLES['/'];
+  const meta = ROUTE_TITLES[location.pathname] ?? ROUTE_TITLES['/files'];
 
   return (
     <div className="flex min-h-screen bg-background text-foreground">
-      {/* Desktop Sidebar */}
       <aside className="hidden w-64 shrink-0 border-r border-sidebar-border md:sticky md:top-0 md:block md:h-screen">
         <SidebarContent />
       </aside>
 
-      {/* Mobile Drawer */}
       <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
         <SheetContent side="left" className="w-64 p-0">
           <SheetTitle className="sr-only">Navigation menu</SheetTitle>

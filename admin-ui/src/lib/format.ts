@@ -15,7 +15,7 @@ export function formatPercent(value: number, total: number, decimals = 1): strin
   return `${pct.toFixed(decimals).replace(/\.0+$/, '')}%`;
 }
 
-export function formatDateTime(iso?: string): string {
+export function formatDateTime(iso?: string | null): string {
   if (!iso) return '—';
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
@@ -29,7 +29,7 @@ export function formatDateTime(iso?: string): string {
   }).format(date);
 }
 
-export function formatRelativeTime(iso?: string): string {
+export function formatRelativeTime(iso?: string | null): string {
   if (!iso) return '—';
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
@@ -47,7 +47,7 @@ export function formatRelativeTime(iso?: string): string {
   return formatDateTime(iso);
 }
 
-export function formatDurationSeconds(seconds?: number): string {
+export function formatDurationSeconds(seconds?: number | null): string {
   if (seconds === undefined || seconds === null || seconds <= 0) return 'None';
   if (seconds < 60) return `${seconds}s`;
   if (seconds < 3600) {
@@ -67,7 +67,8 @@ export function truncateMiddle(value: string, head = 12, tail = 8): string {
   return `${value.slice(0, head)}…${value.slice(-tail)}`;
 }
 
-export function normalizeBaseMime(contentType: string): string {
+export function normalizeBaseMime(contentType?: string | null): string {
+  if (!contentType) return '';
   return contentType.split(';')[0]?.trim().toLowerCase() ?? '';
 }
 
@@ -77,6 +78,14 @@ const SAFE_IMAGE_MIMES = new Set([
   'image/webp',
   'image/gif',
   'image/avif',
+]);
+
+const SAFE_TEXT_MIMES = new Set([
+  'text/plain',
+  'text/markdown',
+  'text/csv',
+  'text/tab-separated-values',
+  'application/json',
 ]);
 
 const ACTIVE_DENY_MIMES = new Set([
@@ -90,26 +99,29 @@ const ACTIVE_DENY_MIMES = new Set([
   'application/x-shockwave-flash',
 ]);
 
-export type SafePreviewKind = 'image' | 'pdf' | 'text' | 'unsafe';
+export type SafePreviewKind = 'image' | 'text' | 'unsafe';
 
 /**
- * Classifies whether a file MIME type may be previewed inline inside the Admin Console.
- * Active content (SVG, HTML, XHTML, XML, JS, Flash, etc.) is ALWAYS blocked from inline rendering.
+ * Classifies whether a file MIME type may be previewed inline inside the console.
+ * Only safe raster images and plain text (rendered strictly as escaped `<pre>` text)
+ * are allowed. Active content (SVG, HTML, XHTML, XML, JS, Flash, etc.) and PDFs are
+ * ALWAYS blocked from inline rendering and require download.
  */
-export function getSafePreviewKind(contentType: string): SafePreviewKind {
+export function getSafePreviewKind(contentType?: string | null): SafePreviewKind {
   const mime = normalizeBaseMime(contentType);
   if (
     !mime ||
     ACTIVE_DENY_MIMES.has(mime) ||
     mime.includes('+xml') ||
+    mime.includes('xml') ||
+    mime.includes('svg') ||
     mime.includes('html') ||
     mime.includes('javascript')
   ) {
     return 'unsafe';
   }
   if (SAFE_IMAGE_MIMES.has(mime)) return 'image';
-  if (mime === 'application/pdf') return 'pdf';
-  if (mime === 'text/plain') return 'text';
+  if (SAFE_TEXT_MIMES.has(mime)) return 'text';
   return 'unsafe';
 }
 
@@ -122,10 +134,46 @@ export function isDifferentOrigin(url: string): boolean {
   }
 }
 
-export function toDatetimeLocalValue(iso?: string): string {
+export function toDatetimeLocalValue(iso?: string | null): string {
   if (!iso) return '';
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '';
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/** Normalizes a VFS path for display/navigation without resolving `/me`. */
+export function normalizeFsPath(raw: string): string {
+  const cleaned = raw.trim().replace(/\\/g, '/').replace(/\/+/g, '/');
+  if (!cleaned || cleaned === '/') return '/';
+  const withLeading = cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
+  return withLeading.length > 1 && withLeading.endsWith('/')
+    ? withLeading.slice(0, -1)
+    : withLeading;
+}
+
+/** Joins a parent directory path and child name into a clean VFS path. */
+export function joinFsPath(dirPath: string, name: string): string {
+  const base = normalizeFsPath(dirPath);
+  const child = name.trim().replace(/^\/+|\/+$/g, '');
+  if (!child) return base;
+  return base === '/' ? `/${child}` : `${base}/${child}`;
+}
+
+export interface BreadcrumbSegment {
+  label: string;
+  path: string;
+}
+
+export function getBreadcrumbs(path: string): BreadcrumbSegment[] {
+  const normalized = normalizeFsPath(path);
+  const crumbs: BreadcrumbSegment[] = [{ label: '/', path: '/' }];
+  if (normalized === '/') return crumbs;
+  const parts = normalized.split('/').filter(Boolean);
+  let acc = '';
+  for (const part of parts) {
+    acc = `${acc}/${part}`;
+    crumbs.push({ label: part, path: acc });
+  }
+  return crumbs;
 }

@@ -1,4 +1,4 @@
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Loader2 } from 'lucide-react';
 import { AuthProvider, useAuth } from '@/context/AuthContext';
@@ -8,8 +8,9 @@ import { Layout } from '@/components/Layout';
 import { LoginPage } from '@/pages/LoginPage';
 import { DashboardPage } from '@/pages/DashboardPage';
 import { FilesPage } from '@/pages/FilesPage';
+import { PermissionsPage } from '@/pages/PermissionsPage';
+import { UsersPage } from '@/pages/UsersPage';
 import { ApiKeysPage } from '@/pages/ApiKeysPage';
-import { BucketsPage } from '@/pages/BucketsPage';
 import { SystemPage } from '@/pages/SystemPage';
 
 const queryClient = new QueryClient({
@@ -28,8 +29,17 @@ const queryClient = new QueryClient({
   },
 });
 
+function AdminOnly({ children }: { children: React.ReactNode }) {
+  const { isAdmin } = useAuth();
+  if (!isAdmin) {
+    return <Navigate to="/files" replace />;
+  }
+  return <>{children}</>;
+}
+
 function ProtectedRoutes() {
-  const { session, loading } = useAuth();
+  const { session, isAdmin, loading } = useAuth();
+  const location = useLocation();
 
   if (loading) {
     return (
@@ -41,27 +51,54 @@ function ProtectedRoutes() {
   }
 
   if (!session) {
-    return <Navigate to="/login" replace />;
+    return <Navigate to="/login" state={{ from: location }} replace />;
   }
+
+  const defaultHome = isAdmin ? '/' : '/files';
 
   return (
     <Layout>
       <Routes>
-        <Route path="/" element={<DashboardPage />} />
+        <Route
+          path="/"
+          element={isAdmin ? <DashboardPage /> : <Navigate to="/files" replace />}
+        />
         <Route path="/files" element={<FilesPage />} />
+        <Route
+          path="/permissions"
+          element={
+            <AdminOnly>
+              <PermissionsPage />
+            </AdminOnly>
+          }
+        />
+        <Route
+          path="/users"
+          element={
+            <AdminOnly>
+              <UsersPage />
+            </AdminOnly>
+          }
+        />
         <Route path="/api-keys" element={<ApiKeysPage />} />
-        <Route path="/buckets" element={<BucketsPage />} />
-        <Route path="/system" element={<SystemPage />} />
-        <Route path="*" element={<Navigate to="/" replace />} />
+        <Route
+          path="/system"
+          element={
+            <AdminOnly>
+              <SystemPage />
+            </AdminOnly>
+          }
+        />
+        <Route path="*" element={<Navigate to={defaultHome} replace />} />
       </Routes>
     </Layout>
   );
 }
 
 function LoginGuard() {
-  const { session, loading } = useAuth();
+  const { session, isAdmin, loading } = useAuth();
   if (loading) return null;
-  if (session) return <Navigate to="/" replace />;
+  if (session) return <Navigate to={isAdmin ? '/' : '/files'} replace />;
   return <LoginPage />;
 }
 

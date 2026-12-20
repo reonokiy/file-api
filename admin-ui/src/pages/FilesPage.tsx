@@ -1,31 +1,51 @@
-import { useState } from 'react';
+import { Fragment, useMemo, useState, type FormEvent } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ChevronLeft,
   ChevronRight,
   Download,
   Eye,
-  Files,
-  Pencil,
+  FileText,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  Globe,
+  Home,
+  Loader2,
+  Move,
   RefreshCw,
-  Search,
   Trash2,
 } from 'lucide-react';
-import { createDownloadUrl, deleteFile, listBuckets, listFiles } from '@/api/endpoints';
+import { createDownloadUrl, deleteFs, listFs, mkdirFs, moveFs } from '@/api/endpoints';
 import { toProblemDetails } from '@/api/client';
-import type { BucketId, FileDto, FileStatus } from '@/api/types';
-import { formatBytes, formatRelativeTime } from '@/lib/format';
+import type { FsNodeDto, ProblemDetails } from '@/api/types';
+import { useAuth } from '@/context/AuthContext';
 import { useToast } from '@/context/ToastContext';
-import { Button } from '@/components/ui/button';
-import { Card, CardContent } from '@/components/ui/card';
-import { Input } from '@/components/ui/input';
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
+  formatBytes,
+  formatRelativeTime,
+  getBreadcrumbs,
+  joinFsPath,
+  normalizeBaseMime,
+  normalizeFsPath,
+} from '@/lib/format';
+import { cn } from '@/lib/utils';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+import { Checkbox } from '@/components/ui/checkbox';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Skeleton } from '@/components/ui/skeleton';
 import {
   Table,
   TableBody,
@@ -34,218 +54,362 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { Skeleton } from '@/components/ui/skeleton';
-import { ProblemBanner } from '@/components/ProblemBanner';
-import { ChecksumBadge, FileStatusBadge } from '@/components/StatusBadges';
 import { EmptyState } from '@/components/EmptyState';
+import { NodeDetailSheet } from '@/components/NodeDetailSheet';
+import { ProblemBanner } from '@/components/ProblemBanner';
+import {
+  NodeKindBadge,
+  PermissionBadge,
+  SystemLockBadge,
+} from '@/components/StatusBadges';
 import { UploadZone } from '@/components/UploadZone';
-import { FilePreviewModal } from '@/components/FilePreviewModal';
-import { FileEditDrawer } from '@/components/FileEditDrawer';
-import { ConfirmDialog } from '@/components/ConfirmDialog';
 
-const ALL_VALUE = '__all__';
+const PAGE_LIMIT = 50;
 
 export function FilesPage() {
-  const queryClient = useQueryClient();
+  const { session } = useAuth();
   const { toast } = useToast();
+  const queryClient = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
 
-  const [bucketFilter, setBucketFilter] = useState<string>(ALL_VALUE);
-  const [statusFilter, setStatusFilter] = useState<string>(ALL_VALUE);
-  const [prefixInput, setPrefixInput] = useState('');
-  const [appliedPrefix, setAppliedPrefix] = useState('');
-  const [cursorStack, setCursorStack] = useState<(string | undefined)[]>([undefined]);
-
-  const [previewFile, setPreviewFile] = useState<FileDto | null>(null);
-  const [editingFile, setEditingFile] = useState<FileDto | null>(null);
-  const [deletingFile, setDeletingFile] = useState<FileDto | null>(null);
-
+  const rawPath = searchParams.get('path') || '/me';
+  const [cursorState, setCursorState] = useState<{ path: string; stack: (string | undefined)[] }>({
+    path: rawPath,
+    stack: [undefined],
+  });
+  const cursorStack = cursorState.path === rawPath ? cursorState.stack : [undefined];
   const currentCursor = cursorStack[cursorStack.length - 1];
 
-  const bucketsQuery = useQuery({
-    queryKey: ['buckets'],
-    queryFn: () => listBuckets({ limit: 100 }),
+  const listQuery = useQuery({
+    queryKey: ['fs-list', rawPath, currentCursor],
+    queryFn: () => listFs({ path: rawPath, limit: PAGE_LIMIT, cursor: currentCursor }),
   });
 
-  const buckets = bucketsQuery.data?.data ?? [];
-  const bucketMap = new Map(buckets.map((b) => [b.id, b]));
+  const normalizedPath = listQuery.data?.path ?? (rawPath === '/me' ? session?.home_path ?? '/me' : normalizeFsPath(rawPath));
+  const effectivePermission = listQuery.data?.effective_permission ?? 'none';
+  const canWrite = effectivePermission === 'write';
+  const breadcrumbs = useMemo(() => getBreadcrumbs(normalizedPath), [normalizedPath]);
 
-  const filesQuery = useQuery({
-    queryKey: ['files', bucketFilter, statusFilter, appliedPrefix, currentCursor],
-    queryFn: () =>
-      listFiles({
-        bucket_id: bucketFilter === ALL_VALUE ? undefined : bucketFilter,
-        status: statusFilter === ALL_VALUE ? undefined : (statusFilter as FileStatus),
-        prefix: appliedPrefix || undefined,
-        limit: 25,
-        cursor: currentCursor,
-      }),
-  });
+  const sortedNodes = useMemo(() => {
+    const items = [...(listQuery.data?.data ?? [])];
+    items.sort((a, b) => {
+      if (a.kind !== b.kind) {
+        return a.kind === 'dir' ? -1 : 1;
+      }
+      return a.name.localeCompare(b.name);
+    });
+    return items;
+  }, [listQuery.data]);
 
-  const deleteMutation = useMutation({
-    mutationFn: (file: FileDto) => deleteFile(file.id),
-    onSuccess: (_res, file) => {
-      toast('Deletion queued (202 Accepted)', {
-        description: `${file.filename} transitioned to deleting for async hard deletion.`,
-        variant: 'success',
-      });
-      setDeletingFile(null);
-      void queryClient.invalidateQueries({ queryKey: ['files'] });
+  const navigateTo = (targetPath: string) => {
+    setSearchParams({ path: targetPath });
+  };
+
+  // Detail / Safe preview sheet
+  const [selectedNode, setSelectedNode] = useState<FsNodeDto | null>(null);
+
+  // New Folder dialog
+  const [mkdirOpen, setMkdirOpen] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [mkdirProblem, setMkdirProblem] = useState<ProblemDetails | null>(null);
+
+  const mkdirMutation = useMutation({
+    mutationFn: (path: string) => mkdirFs({ path }),
+    onSuccess: (created) => {
+      toast('Folder created', { description: created.path, variant: 'success' });
+      setMkdirOpen(false);
+      setNewFolderName('');
+      setMkdirProblem(null);
+      void queryClient.invalidateQueries({ queryKey: ['fs-list'] });
       void queryClient.invalidateQueries({ queryKey: ['admin-usage'] });
     },
-    onError: (err) => {
-      toast('Delete failed', {
-        description: toProblemDetails(err).detail,
-        variant: 'error',
-      });
-    },
+    onError: (err) => setMkdirProblem(toProblemDetails(err)),
   });
 
-  const handleDownload = async (file: FileDto) => {
-    try {
-      const res = await createDownloadUrl(file.id, {
-        disposition: 'attachment',
-        ttl_seconds: 300,
-        filename: file.filename,
+  const handleMkdirSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    setMkdirProblem(null);
+    const trimmed = newFolderName.trim();
+    if (!trimmed) {
+      setMkdirProblem({
+        type: 'about:blank',
+        title: 'Validation Error',
+        status: 400,
+        code: 'validation_error',
+        detail: 'Folder name is required.',
+        retryable: false,
       });
-      window.open(res.url, '_blank', 'noopener,noreferrer');
-      if (res.delivery) {
-        toast(`Opened signed link (${res.delivery})`, {
-          description: `URL expires shortly for ${file.filename}.`,
-          variant: 'info',
-        });
+      return;
+    }
+    const target = trimmed.startsWith('/') ? normalizeFsPath(trimmed) : joinFsPath(normalizedPath, trimmed);
+    mkdirMutation.mutate(target);
+  };
+
+  // Move / Rename dialog
+  const [movingNode, setMovingNode] = useState<FsNodeDto | null>(null);
+  const [moveTargetPath, setMoveTargetPath] = useState('');
+  const [moveOverwrite, setMoveOverwrite] = useState(false);
+  const [moveProblem, setMoveProblem] = useState<ProblemDetails | null>(null);
+
+  const openMoveDialog = (node: FsNodeDto) => {
+    setMovingNode(node);
+    setMoveTargetPath(node.path);
+    setMoveOverwrite(false);
+    setMoveProblem(null);
+  };
+
+  const moveMutation = useMutation({
+    mutationFn: () =>
+      moveFs({
+        from_path: movingNode!.path,
+        to_path: normalizeFsPath(moveTargetPath),
+        overwrite: moveOverwrite,
+      }),
+    onSuccess: (moved) => {
+      toast('Moved successfully', {
+        description: `${movingNode?.path} → ${moved.path}`,
+        variant: 'success',
+      });
+      if (selectedNode?.id === moved.id) {
+        setSelectedNode(moved);
       }
+      setMovingNode(null);
+      void queryClient.invalidateQueries({ queryKey: ['fs-list'] });
+    },
+    onError: (err) => setMoveProblem(toProblemDetails(err)),
+  });
+
+  const handleMoveSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    setMoveProblem(null);
+    if (!movingNode) return;
+    const dest = normalizeFsPath(moveTargetPath);
+    if (!dest || dest === movingNode.path) {
+      setMoveProblem({
+        type: 'about:blank',
+        title: 'Validation Error',
+        status: 400,
+        code: 'validation_error',
+        detail: 'Destination path must differ from the source path.',
+        retryable: false,
+      });
+      return;
+    }
+    moveMutation.mutate();
+  };
+
+  // Delete dialog
+  const [deletingNode, setDeletingNode] = useState<FsNodeDto | null>(null);
+  const [deleteRecursive, setDeleteRecursive] = useState(false);
+  const [deleteProblem, setDeleteProblem] = useState<ProblemDetails | null>(null);
+
+  const openDeleteDialog = (node: FsNodeDto) => {
+    setDeletingNode(node);
+    setDeleteRecursive(false);
+    setDeleteProblem(null);
+  };
+
+  const deleteMutation = useMutation({
+    mutationFn: () => deleteFs(deletingNode!.path, deletingNode!.kind === 'dir' && deleteRecursive),
+    onSuccess: (res) => {
+      toast('Deleted', {
+        description: `${res.path} (${res.deleted_nodes} node${res.deleted_nodes === 1 ? '' : 's'})`,
+        variant: 'success',
+      });
+      if (selectedNode?.path === res.path) {
+        setSelectedNode(null);
+      }
+      setDeletingNode(null);
+      void queryClient.invalidateQueries({ queryKey: ['fs-list'] });
+      void queryClient.invalidateQueries({ queryKey: ['admin-usage'] });
+    },
+    onError: (err) => setDeleteProblem(toProblemDetails(err)),
+  });
+
+  const handleQuickDownload = async (node: FsNodeDto) => {
+    try {
+      const res = await createDownloadUrl({
+        path: node.path,
+        disposition: 'attachment',
+        filename: node.name,
+      });
+      const anchor = document.createElement('a');
+      anchor.href = res.url;
+      anchor.download = node.name;
+      anchor.rel = 'noopener noreferrer';
+      anchor.target = '_blank';
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
     } catch (err) {
-      toast('Unable to create download URL', {
-        description: toProblemDetails(err).detail,
+      toast('Download failed', {
+        description: toProblemDetails(err).detail ?? 'Could not create download URL.',
         variant: 'error',
       });
     }
   };
 
-  const resetPagination = () => setCursorStack([undefined]);
-
-  const applySearch = () => {
-    setAppliedPrefix(prefixInput.trim());
-    resetPagination();
-  };
-
-  const files = filesQuery.data?.data ?? [];
-  const pageMeta = filesQuery.data?.page;
-  const defaultUploadBucketId = (
-    bucketFilter !== ALL_VALUE ? bucketFilter : buckets[0]?.id ?? ''
-  ) as BucketId | '';
+  const homePath = session?.home_path ?? '/me';
+  const isHomeActive =
+    rawPath === '/me' ||
+    normalizedPath === homePath ||
+    normalizedPath.startsWith(`${homePath}/`);
+  const isSharedActive = normalizedPath === '/shared' || normalizedPath.startsWith('/shared/');
+  const isRootActive = normalizedPath === '/';
 
   return (
-    <div className="space-y-6">
-      <UploadZone
-        buckets={buckets}
-        defaultBucketId={defaultUploadBucketId}
-        onUploaded={(created) => {
-          toast('Upload completed', {
-            description: `${created.filename} is now ready.`,
-            variant: 'success',
-          });
-          void queryClient.invalidateQueries({ queryKey: ['files'] });
-          void queryClient.invalidateQueries({ queryKey: ['admin-usage'] });
-        }}
-      />
-
-      {/* Filter Bar */}
-      <Card className="py-4">
-        <CardContent className="flex flex-wrap items-center gap-3 px-4">
-          <div className="w-full sm:w-48">
-            <Select
-              value={bucketFilter}
-              onValueChange={(value) => {
-                setBucketFilter(value);
-                resetPagination();
-              }}
-            >
-              <SelectTrigger>
-                <SelectValue placeholder="All buckets" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={ALL_VALUE}>All buckets</SelectItem>
-                {buckets.map((bucket) => (
-                  <SelectItem key={bucket.id} value={bucket.id}>
-                    {bucket.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-
-          <div className="w-full sm:w-36">
-            <Select
-              value={statusFilter}
-              onValueChange={(value) => {
-                setStatusFilter(value);
-                resetPagination();
-              }}
-            >
-              <SelectTrigger>
-                <SelectValue placeholder="All statuses" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={ALL_VALUE}>All statuses</SelectItem>
-                <SelectItem value="ready">ready</SelectItem>
-                <SelectItem value="pending">pending</SelectItem>
-                <SelectItem value="deleting">deleting</SelectItem>
-                <SelectItem value="deleted">deleted</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-
-          <form
-            className="flex min-w-52 flex-1 items-center gap-2"
-            onSubmit={(e) => {
-              e.preventDefault();
-              applySearch();
-            }}
+    <div className="space-y-5">
+      {/* Top Toolbar: Quick Root Pills + Actions */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant={isHomeActive ? 'default' : 'outline'}
+            size="sm"
+            onClick={() => navigateTo('/me')}
           >
-            <div className="relative flex-1">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                value={prefixInput}
-                onChange={(e) => setPrefixInput(e.target.value)}
-                placeholder="Filter by virtual path prefix…"
-                className="pl-8 font-mono text-xs"
-              />
-            </div>
-            <Button type="submit" variant="secondary" size="sm">
-              Filter
-            </Button>
-          </form>
+            <Home className="size-3.5" />
+            My Home
+          </Button>
+          <Button
+            type="button"
+            variant={isSharedActive ? 'default' : 'outline'}
+            size="sm"
+            onClick={() => navigateTo('/shared')}
+          >
+            <Globe className="size-3.5" />
+            Shared
+          </Button>
+          <Button
+            type="button"
+            variant={isRootActive ? 'default' : 'outline'}
+            size="sm"
+            onClick={() => navigateTo('/')}
+          >
+            <FolderOpen className="size-3.5" />
+            Root
+          </Button>
+        </div>
 
+        <div className="flex items-center gap-2">
           <Button
             type="button"
             variant="outline"
             size="sm"
-            onClick={() => void filesQuery.refetch()}
-            disabled={filesQuery.isFetching}
+            onClick={() => void listQuery.refetch()}
+            disabled={listQuery.isFetching}
           >
-            <RefreshCw className={`size-3.5 ${filesQuery.isFetching ? 'animate-spin' : ''}`} />
+            <RefreshCw className={cn('size-3.5', listQuery.isFetching && 'animate-spin')} />
             Refresh
           </Button>
-        </CardContent>
+          <Button
+            type="button"
+            size="sm"
+            disabled={!canWrite}
+            title={!canWrite ? 'Write permission required in this directory' : undefined}
+            onClick={() => {
+              setNewFolderName('');
+              setMkdirProblem(null);
+              setMkdirOpen(true);
+            }}
+          >
+            <FolderPlus className="size-4" />
+            New Folder
+          </Button>
+        </div>
+      </div>
+
+      {/* Breadcrumbs & Effective Permission */}
+      <Card className="px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <nav
+            aria-label="Directory breadcrumbs"
+            className="flex min-w-0 flex-wrap items-center gap-1 text-sm"
+          >
+            {breadcrumbs.map((crumb, index) => {
+              const isLast = index === breadcrumbs.length - 1;
+              return (
+                <Fragment key={crumb.path}>
+                  {index > 0 && (
+                    <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => navigateTo(crumb.path)}
+                    className={cn(
+                      'rounded px-1.5 py-0.5 font-mono text-xs transition-colors cursor-pointer',
+                      isLast
+                        ? 'bg-accent font-semibold text-accent-foreground'
+                        : 'text-muted-foreground hover:bg-muted hover:text-foreground',
+                    )}
+                  >
+                    {crumb.label}
+                  </button>
+                </Fragment>
+              );
+            })}
+          </nav>
+
+          <div className="flex shrink-0 items-center gap-2">
+            <span className="hidden text-xs text-muted-foreground sm:inline">Effective access:</span>
+            <PermissionBadge permission={effectivePermission} />
+          </div>
+        </div>
+        <p className="mt-1.5 font-mono text-[11px] text-muted-foreground">
+          Normalized path: <span className="text-foreground">{normalizedPath}</span>
+        </p>
       </Card>
 
-      {filesQuery.error != null && <ProblemBanner error={filesQuery.error} />}
+      {listQuery.error != null && <ProblemBanner error={listQuery.error} />}
 
-      {/* Files Table */}
-      <Card className="py-0 overflow-hidden">
-        {filesQuery.isLoading ? (
+      {/* Direct Presigned PUT Upload Zone */}
+      <UploadZone
+        targetDir={normalizedPath}
+        canWrite={canWrite}
+        onUploaded={(node, overwritten) => {
+          toast(overwritten ? 'File overwritten' : 'File uploaded', {
+            description: node.path,
+            variant: 'success',
+          });
+          void queryClient.invalidateQueries({ queryKey: ['fs-list'] });
+          void queryClient.invalidateQueries({ queryKey: ['admin-usage'] });
+        }}
+      />
+
+      {/* Directory Listing Table */}
+      <Card className="overflow-hidden py-0">
+        {listQuery.isLoading ? (
           <div className="space-y-3 p-5">
             {Array.from({ length: 5 }).map((_, i) => (
               <Skeleton key={i} className="h-10 w-full" />
             ))}
           </div>
-        ) : files.length === 0 ? (
+        ) : sortedNodes.length === 0 ? (
           <div className="p-6">
             <EmptyState
-              icon={Files}
-              title="No files found"
-              description="Upload a file above or adjust your bucket, status, or path prefix filters."
+              icon={FolderOpen}
+              title="Directory is empty"
+              description={
+                canWrite
+                  ? 'Upload files above or create a new folder to start organizing content here.'
+                  : 'No readable files or folders are visible in this directory.'
+              }
+              action={
+                canWrite ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => {
+                      setNewFolderName('');
+                      setMkdirProblem(null);
+                      setMkdirOpen(true);
+                    }}
+                  >
+                    <FolderPlus className="size-4" />
+                    New Folder
+                  </Button>
+                ) : undefined
+              }
             />
           </div>
         ) : (
@@ -253,170 +417,311 @@ export function FilesPage() {
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>File</TableHead>
-                  <TableHead>Bucket</TableHead>
-                  <TableHead>MIME Type</TableHead>
-                  <TableHead className="text-right">Size</TableHead>
-                  <TableHead>Status</TableHead>
-                  <TableHead>Checksum</TableHead>
-                  <TableHead>Created</TableHead>
+                  <TableHead className="w-28">Kind</TableHead>
+                  <TableHead>Name</TableHead>
+                  <TableHead className="w-28 text-right">Size</TableHead>
+                  <TableHead className="hidden md:table-cell">Content-Type</TableHead>
+                  <TableHead className="hidden sm:table-cell">Updated</TableHead>
                   <TableHead className="text-right">Actions</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {files.map((file) => (
-                  <TableRow key={file.id}>
-                    <TableCell className="max-w-64">
-                      <div className="min-w-0">
-                        <p className="truncate font-medium">{file.filename}</p>
-                        <p className="truncate font-mono text-[11px] text-muted-foreground">
-                          {file.path || file.id}
-                        </p>
-                      </div>
-                    </TableCell>
-                    <TableCell className="text-xs">
-                      <span className="font-medium">
-                        {bucketMap.get(file.bucket_id)?.name ?? file.bucket_id}
-                      </span>
-                    </TableCell>
-                    <TableCell className="font-mono text-xs text-muted-foreground">
-                      {file.content_type}
-                    </TableCell>
-                    <TableCell className="text-right font-mono text-xs tabular-nums">
-                      {formatBytes(file.size_bytes)}
-                    </TableCell>
-                    <TableCell>
-                      <FileStatusBadge status={file.status} />
-                    </TableCell>
-                    <TableCell>
-                      <ChecksumBadge verified={file.checksum_verified} />
-                    </TableCell>
-                    <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
-                      {formatRelativeTime(file.created_at)}
-                    </TableCell>
-                    <TableCell className="text-right">
-                      <div className="flex items-center justify-end gap-1">
-                        <Button
+                {sortedNodes.map((node) => {
+                  const isDir = node.kind === 'dir';
+                  const mutateDisabled = !canWrite || node.is_system;
+                  const mutateTitle = node.is_system
+                    ? 'System directories are protected'
+                    : !canWrite
+                      ? 'Write permission required'
+                      : undefined;
+
+                  return (
+                    <TableRow key={node.id}>
+                      <TableCell>
+                        <NodeKindBadge kind={node.kind} isSystem={node.is_system} />
+                      </TableCell>
+                      <TableCell>
+                        <button
                           type="button"
-                          variant="ghost"
-                          size="icon-sm"
-                          title="Safe preview"
-                          disabled={file.status !== 'ready'}
-                          onClick={() => setPreviewFile(file)}
+                          onClick={() => (isDir ? navigateTo(node.path) : setSelectedNode(node))}
+                          className="flex items-center gap-2 text-left font-medium hover:underline cursor-pointer"
                         >
-                          <Eye className="size-4" />
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-sm"
-                          title="Open signed download link"
-                          disabled={file.status !== 'ready'}
-                          onClick={() => void handleDownload(file)}
-                        >
-                          <Download className="size-4" />
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-sm"
-                          title="Edit metadata"
-                          disabled={file.status === 'deleted' || file.status === 'deleting'}
-                          onClick={() => setEditingFile(file)}
-                        >
-                          <Pencil className="size-4" />
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-sm"
-                          title="Delete file (202 async)"
-                          disabled={file.status === 'deleted' || file.status === 'deleting'}
-                          onClick={() => setDeletingFile(file)}
-                          className="text-destructive hover:text-destructive"
-                        >
-                          <Trash2 className="size-4" />
-                        </Button>
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                ))}
+                          {isDir ? (
+                            <Folder className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                          ) : (
+                            <FileText className="size-4 shrink-0 text-muted-foreground" />
+                          )}
+                          <span className="truncate">{node.name}</span>
+                          {node.is_system && <SystemLockBadge />}
+                        </button>
+                      </TableCell>
+                      <TableCell className="text-right font-mono text-xs tabular-nums text-muted-foreground">
+                        {isDir ? '—' : formatBytes(node.size_bytes)}
+                      </TableCell>
+                      <TableCell className="hidden max-w-52 truncate font-mono text-xs text-muted-foreground md:table-cell">
+                        {isDir ? '—' : normalizeBaseMime(node.content_type) || 'application/octet-stream'}
+                      </TableCell>
+                      <TableCell className="hidden whitespace-nowrap text-xs text-muted-foreground sm:table-cell">
+                        {formatRelativeTime(node.updated_at)}
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex items-center justify-end gap-1">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            title="Inspect details"
+                            onClick={() => setSelectedNode(node)}
+                          >
+                            <Eye className="size-3.5" />
+                          </Button>
+                          {!isDir && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-sm"
+                              title="Download"
+                              onClick={() => void handleQuickDownload(node)}
+                            >
+                              <Download className="size-3.5" />
+                            </Button>
+                          )}
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            disabled={mutateDisabled}
+                            title={mutateTitle ?? 'Move / Rename'}
+                            onClick={() => openMoveDialog(node)}
+                          >
+                            <Move className="size-3.5" />
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            disabled={mutateDisabled}
+                            title={mutateTitle ?? 'Delete'}
+                            onClick={() => openDeleteDialog(node)}
+                            className="text-destructive hover:text-destructive disabled:text-muted-foreground"
+                          >
+                            <Trash2 className="size-3.5" />
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
               </TableBody>
             </Table>
 
-            <div className="flex items-center justify-between border-t px-4 py-3 text-xs text-muted-foreground">
-              <span>
-                Page {cursorStack.length} · {files.length} item{files.length === 1 ? '' : 's'}
-              </span>
-              <div className="flex items-center gap-2">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={cursorStack.length <= 1}
-                  onClick={() => setCursorStack((prev) => prev.slice(0, -1))}
-                >
-                  <ChevronLeft className="size-3.5" />
-                  Previous
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={!pageMeta?.has_more || !pageMeta?.next_cursor}
-                  onClick={() => {
-                    if (pageMeta?.next_cursor) {
-                      setCursorStack((prev) => [...prev, pageMeta.next_cursor]);
+            {(cursorStack.length > 1 || listQuery.data?.page.has_more) && (
+              <div className="flex items-center justify-between border-t px-4 py-3 text-xs text-muted-foreground">
+                <span>Page {cursorStack.length}</span>
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={cursorStack.length <= 1}
+                    onClick={() =>
+                      setCursorState({
+                        path: rawPath,
+                        stack: cursorStack.length > 1 ? cursorStack.slice(0, -1) : [undefined],
+                      })
                     }
-                  }}
-                >
-                  Next
-                  <ChevronRight className="size-3.5" />
-                </Button>
+                  >
+                    <ChevronLeft className="size-3.5" />
+                    Previous
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={!listQuery.data?.page.has_more || !listQuery.data?.page.next_cursor}
+                    onClick={() => {
+                      const next = listQuery.data?.page.next_cursor;
+                      if (next) {
+                        setCursorState({
+                          path: rawPath,
+                          stack: [...cursorStack, next],
+                        });
+                      }
+                    }}
+                  >
+                    Next
+                    <ChevronRight className="size-3.5" />
+                  </Button>
+                </div>
               </div>
-            </div>
+            )}
           </>
         )}
       </Card>
 
-      <FilePreviewModal
-        file={previewFile}
-        onOpenChange={(open) => {
-          if (!open) setPreviewFile(null);
-        }}
-      />
+      {/* New Folder Dialog */}
+      <Dialog open={mkdirOpen} onOpenChange={setMkdirOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>New Folder</DialogTitle>
+            <DialogDescription>
+              Create a directory inside <code className="font-mono">{normalizedPath}</code> (missing
+              parent segments are created automatically).
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleMkdirSubmit} className="space-y-4">
+            {mkdirProblem && <ProblemBanner problem={mkdirProblem} />}
+            <div className="space-y-1.5">
+              <Label htmlFor="mkdir-name">Folder name or path</Label>
+              <Input
+                id="mkdir-name"
+                value={newFolderName}
+                onChange={(e) => setNewFolderName(e.target.value)}
+                placeholder="e.g. invoices or 2026/q4"
+                className="font-mono text-xs"
+                autoFocus
+                required
+              />
+            </div>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setMkdirOpen(false)}
+                disabled={mkdirMutation.isPending}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" disabled={mkdirMutation.isPending}>
+                {mkdirMutation.isPending && <Loader2 className="size-4 animate-spin" />}
+                Create
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
 
-      <FileEditDrawer
-        file={editingFile}
+      {/* Move / Rename Dialog */}
+      <Dialog
+        open={Boolean(movingNode)}
         onOpenChange={(open) => {
-          if (!open) setEditingFile(null);
+          if (!open) setMovingNode(null);
         }}
-        onSaved={(updated) => {
-          toast('Metadata updated', {
-            description: `${updated.filename} saved (v${updated.version}).`,
-            variant: 'success',
-          });
-          void queryClient.invalidateQueries({ queryKey: ['files'] });
-        }}
-      />
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Move / Rename</DialogTitle>
+            <DialogDescription>
+              Atomic PostgreSQL rename for{' '}
+              <code className="font-mono break-all">{movingNode?.path}</code> (zero object-storage
+              copy).
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleMoveSubmit} className="space-y-4">
+            {moveProblem && <ProblemBanner problem={moveProblem} />}
+            <div className="space-y-1.5">
+              <Label htmlFor="move-dest">Destination path</Label>
+              <Input
+                id="move-dest"
+                value={moveTargetPath}
+                onChange={(e) => setMoveTargetPath(e.target.value)}
+                className="font-mono text-xs"
+                autoFocus
+                required
+              />
+            </div>
+            {movingNode?.kind === 'file' && (
+              <label className="flex cursor-pointer items-center gap-2 text-xs">
+                <Checkbox
+                  checked={moveOverwrite}
+                  onCheckedChange={(checked) => setMoveOverwrite(checked === true)}
+                />
+                <span>Overwrite if destination file already exists</span>
+              </label>
+            )}
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setMovingNode(null)}
+                disabled={moveMutation.isPending}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" disabled={moveMutation.isPending}>
+                {moveMutation.isPending && <Loader2 className="size-4 animate-spin" />}
+                Move
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
 
-      <ConfirmDialog
-        open={Boolean(deletingFile)}
+      {/* Delete Dialog */}
+      <Dialog
+        open={Boolean(deletingNode)}
         onOpenChange={(open) => {
-          if (!open) setDeletingFile(null);
+          if (!open) setDeletingNode(null);
         }}
-        title="Delete file?"
-        description={
-          deletingFile
-            ? `This submits an asynchronous hard delete (HTTP 202) for "${deletingFile.filename}", evicting cache immediately and removing all B2 versions via the worker queue.`
-            : ''
-        }
-        confirmLabel="Queue hard delete"
-        loading={deleteMutation.isPending}
-        onConfirm={() => {
-          if (deletingFile) deleteMutation.mutate(deletingFile);
-        }}
-      />
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              Delete {deletingNode?.kind === 'dir' ? 'directory' : 'file'}?
+            </DialogTitle>
+            <DialogDescription>
+              <code className="font-mono break-all">{deletingNode?.path}</code> will be removed and
+              its underlying storage scheduled for async hard deletion.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4">
+            {deleteProblem && <ProblemBanner problem={deleteProblem} />}
+
+            {deletingNode?.kind === 'dir' && (
+              <div className="space-y-3">
+                <Alert variant="warning">
+                  <AlertTitle>Non-empty directory protection</AlertTitle>
+                  <AlertDescription>
+                    Deleting a non-empty folder requires enabling recursive delete, which removes
+                    all nested files and subdirectories permanently.
+                  </AlertDescription>
+                </Alert>
+                <label className="flex cursor-pointer items-center gap-2 text-sm">
+                  <Checkbox
+                    checked={deleteRecursive}
+                    onCheckedChange={(checked) => setDeleteRecursive(checked === true)}
+                  />
+                  <span>Delete recursively (include all children)</span>
+                </label>
+              </div>
+            )}
+          </div>
+
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setDeletingNode(null)}
+              disabled={deleteMutation.isPending}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              onClick={() => deleteMutation.mutate()}
+              disabled={deleteMutation.isPending}
+            >
+              {deleteMutation.isPending && <Loader2 className="size-4 animate-spin" />}
+              Delete
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Node Metadata & Safe Preview Sheet */}
+      <NodeDetailSheet node={selectedNode} onClose={() => setSelectedNode(null)} />
     </div>
   );
 }

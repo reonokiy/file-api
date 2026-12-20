@@ -4,24 +4,25 @@
  */
 
 export interface paths {
-    "/v1/admin/audit-logs": {
+    "/v1/admin/acls": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** List project audit logs using cursor pagination (admin session only). */
-        get: operations["listAuditLogs"];
+        /** List directory ACL rules (admin only). */
+        get: operations["adminListAcls"];
         put?: never;
-        post?: never;
+        /** Create or update (upsert) a directory ACL rule (admin only). */
+        post: operations["adminCreateAcl"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/v1/admin/auth/logout": {
+    "/v1/admin/acls/{acl_id}": {
         parameters: {
             query?: never;
             header?: never;
@@ -30,57 +31,23 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Revoke the active admin session, clear the session cookie, and optionally return the IdP end-session URL. */
-        post: operations["adminLogout"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/auth/oidc/callback": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Complete the OIDC Authorization Code callback, issue an HttpOnly session cookie, and redirect back to Admin UI. */
-        get: operations["adminOidcCallback"];
-        put?: never;
         post?: never;
-        delete?: never;
+        /** Delete a directory ACL rule (admin only). */
+        delete: operations["adminDeleteAcl"];
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/v1/admin/auth/oidc/config": {
+    "/v1/admin/audit-logs": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Return public OIDC login button metadata (whether enabled, provider name, authorize URL). */
-        get: operations["adminOidcConfig"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/admin/auth/oidc/start": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Begin OIDC Authorization Code + PKCE (`S256`) login and redirect the browser to the IdP. */
-        get: operations["adminOidcStart"];
+        /** List audit logs using cursor pagination (admin only). */
+        get: operations["adminListAuditLogs"];
         put?: never;
         post?: never;
         delete?: never;
@@ -96,8 +63,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List background worker jobs using cursor pagination (admin session only). */
-        get: operations["listJobs"];
+        /** List background worker jobs using cursor pagination (admin only). */
+        get: operations["adminListJobs"];
         put?: never;
         post?: never;
         delete?: never;
@@ -106,15 +73,15 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/admin/me": {
+    "/v1/admin/permissions/check": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Return the currently authenticated admin user, active project, role, and CSRF token. */
-        get: operations["adminMe"];
+        /** Explain the effective permission a target user has on a given VFS path (admin only). */
+        get: operations["adminCheckPermission"];
         put?: never;
         post?: never;
         delete?: never;
@@ -130,14 +97,48 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Return project quota utilization, cache statistics, bucket count, and active API key count. */
-        get: operations["getAdminUsage"];
+        /** Return system quota utilization, cache statistics, and entity counts (admin only). */
+        get: operations["adminUsage"];
         put?: never;
         post?: never;
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/users": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List all users with quota utilization (admin only). */
+        get: operations["adminListUsers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/users/{user_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update a user's display name, role, active state, or quota bytes (admin only). */
+        patch: operations["adminPatchUser"];
         trace?: never;
     };
     "/v1/api-keys": {
@@ -147,10 +148,13 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List project API keys (never returns secret hashes or plaintext secrets). */
+        /** List the authenticated user's own API keys. */
         get: operations["listApiKeys"];
         put?: never;
-        /** Create a scoped API key. Plaintext `secret` is returned once in this response. */
+        /**
+         * Create a scoped API key owned by the authenticated user.
+         *     Effective permission is always intersected with the owning user's permissions.
+         */
         post: operations["createApiKey"];
         delete?: never;
         options?: never;
@@ -165,73 +169,17 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Fetch metadata for a single API key. */
-        get: operations["getApiKey"];
+        get?: never;
         put?: never;
         post?: never;
-        /** Revoke an API key immediately (idempotent). */
+        /** Revoke one of the authenticated user's own API keys (idempotent). */
         delete: operations["revokeApiKey"];
         options?: never;
         head?: never;
-        /** Update mutable API key attributes (`name`, `scopes`, `allowed_bucket_ids`, `allowed_prefixes`, `expires_at`). */
-        patch: operations["patchApiKey"];
-        trace?: never;
-    };
-    "/v1/buckets": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List logical buckets accessible to the caller. */
-        get: operations["listBuckets"];
-        put?: never;
-        /** Create a logical bucket (supports `Idempotency-Key`). */
-        post: operations["createBucket"];
-        delete?: never;
-        options?: never;
-        head?: never;
         patch?: never;
         trace?: never;
     };
-    "/v1/buckets/{bucket_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Fetch a single logical bucket and its strong `ETag`. */
-        get: operations["getBucket"];
-        put?: never;
-        post?: never;
-        /** Delete an empty logical bucket. */
-        delete: operations["deleteBucket"];
-        options?: never;
-        head?: never;
-        /** Update logical bucket policies with optional `If-Match` optimistic concurrency. */
-        patch: operations["patchBucket"];
-        trace?: never;
-    };
-    "/v1/files": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List files with keyset pagination ordered by `(created_at DESC, id DESC)`. */
-        get: operations["listFiles"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/v1/files/proxy": {
+    "/v1/auth/logout": {
         parameters: {
             query?: never;
             header?: never;
@@ -240,58 +188,83 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Optional server-proxied multipart upload (`<= PROXY_UPLOAD_MAX_BYTES`) with inline SHA-256 verification. */
-        post: operations["proxyUploadFile"];
+        /** Revoke the active session, clear the session cookie, and optionally return the IdP end-session URL. */
+        post: operations["authLogout"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/v1/files/{file_id}": {
+    "/v1/auth/me": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Fetch file metadata with `If-None-Match` (`304 Not Modified`) support. */
-        get: operations["getFile"];
-        put?: never;
-        post?: never;
-        /** Soft-delete a ready file immediately (`status = deleting`), evict cache, and enqueue async hard deletion (`202 Accepted`). */
-        delete: operations["deleteFile"];
-        options?: never;
-        head?: never;
-        /**
-         * Update mutable file metadata with `If-Match` optimistic concurrency.
-         *     Supplying a changed `visibility` returns `422 visibility_change_not_supported`.
-         */
-        patch: operations["patchFile"];
-        trace?: never;
-    };
-    "/v1/files/{file_id}/content": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Stream file content directly on the control plane (`GET /v1/files/{file_id}/content`).
-         * @description Enforces AuthZ-before-cache and ALWAYS forces `Content-Disposition: attachment` on same-origin responses.
-         */
-        get: operations["getFileContent"];
+        /** Return the currently authenticated user's profile, handle, home path, quota usage, and CSRF token. */
+        get: operations["authMe"];
         put?: never;
         post?: never;
         delete?: never;
         options?: never;
-        /** Inspect file headers without transferring body (`HEAD /v1/files/{file_id}/content`). */
-        head: operations["headFileContent"];
+        head?: never;
         patch?: never;
         trace?: never;
     };
-    "/v1/files/{file_id}/download-url": {
+    "/v1/auth/oidc/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Complete the OIDC callback, issue an HttpOnly session cookie, and redirect back to the UI. */
+        get: operations["authOidcCallback"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/oidc/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Return public OIDC login configuration (enabled flag, provider name, authorize URL). */
+        get: operations["authOidcConfig"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/oidc/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Begin OIDC Authorization Code + PKCE (`S256`) login and redirect the browser to the IdP. */
+        get: operations["authOidcStart"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/fs": {
         parameters: {
             query?: never;
             header?: never;
@@ -300,18 +273,37 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Generate a time-limited download URL routed to the isolated cache listener (`delivery: cache`)
-         *     or directly to object storage (`delivery: direct`).
-         */
-        post: operations["createDownloadUrl"];
-        delete?: never;
+        post?: never;
+        /** Delete a file or directory (pass `recursive=true` for non-empty directories). */
+        delete: operations["fsDelete"];
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/v1/uploads": {
+    "/v1/fs/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Download file bytes via same-origin control plane (forces `attachment` + sandbox CSP). */
+        get: operations["fsGetContent"];
+        /**
+         * 1-step small file upload (`<= PROXY_UPLOAD_MAX_BYTES`) with inline SHA-256 verification.
+         *     Mounted with a dedicated `DefaultBodyLimit` equal to `proxy_upload_max_bytes`.
+         */
+        put: operations["fsPutContent"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        /** Retrieve headers for file content without body. */
+        head: operations["fsHeadContent"];
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/fs/download-url": {
         parameters: {
             query?: never;
             header?: never;
@@ -320,7 +312,92 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Initialize a single Presigned PUT upload targeting `staging/{project}/{upload}`. */
+        /** Generate a signed download URL (routed to isolated cache listener `:8081` or direct presigned GET). */
+        post: operations["fsCreateDownloadUrl"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/fs/list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List entries in a VFS directory, hiding unreadable siblings while preserving navigable branches. */
+        get: operations["fsList"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/fs/mkdir": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create a directory (and any missing parent directories) idempotently. */
+        post: operations["fsMkdir"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/fs/move": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Move or rename a file or directory atomically inside PostgreSQL (zero object-storage copy). */
+        post: operations["fsMove"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/fs/stat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect metadata and strong ETag for a VFS file or directory node. */
+        get: operations["fsStat"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/fs/uploads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Initialize a direct Presigned PUT upload session targeting `staging/`. */
         post: operations["initUpload"];
         delete?: never;
         options?: never;
@@ -328,25 +405,25 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/uploads/{upload_id}": {
+    "/v1/fs/uploads/{upload_id}": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Fetch status of an upload session. */
+        /** Inspect an upload session owned by the caller (or any session for admins). */
         get: operations["getUpload"];
         put?: never;
         post?: never;
-        /** Abort a pending upload session, release reserved quota, and schedule staging cleanup. */
-        delete: operations["abortUpload"];
+        /** Abort a pending upload session via DELETE. */
+        delete: operations["deleteUpload"];
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/v1/uploads/{upload_id}/complete": {
+    "/v1/fs/uploads/{upload_id}/abort": {
         parameters: {
             query?: never;
             header?: never;
@@ -355,15 +432,15 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Verify staged object, promote to immutable object key, and mark file `ready`. */
-        post: operations["completeUpload"];
+        /** Abort a pending upload session, release reserved quota, and enqueue staging cleanup. */
+        post: operations["abortUpload"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/v1/uploads/{upload_id}/parts/presign": {
+    "/v1/fs/uploads/{upload_id}/complete": {
         parameters: {
             query?: never;
             header?: never;
@@ -372,8 +449,8 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Reserved V1 multipart part presigning endpoint (always returns `501 not_implemented` in MVP). */
-        post: operations["presignUploadParts"];
+        /** Complete a staged Presigned PUT upload, promoting it atomically to `fs_nodes`. */
+        post: operations["completeUpload"];
         delete?: never;
         options?: never;
         head?: never;
@@ -385,35 +462,42 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         /**
-         * @description Principal category recorded in audit logs and resource ownership fields.
+         * @description Prefixed directory ACL rule identifier (`acl_<uuidv7>`).
+         * @example acl_01950f4c-8d2a-7c3b-9e1f-2a3b4c5d6e7f
+         */
+        AclId: string;
+        /**
+         * @description Subject target kind for a directory ACL rule.
          * @enum {string}
          */
-        ActorType: "user" | "api_key" | "client_token" | "system";
-        AdminLogoutResponse: {
-            end_session_url?: string | null;
-        };
-        AdminMeResponse: {
-            csrf_token: string;
-            display_name?: string | null;
-            email: string;
-            project_id: components["schemas"]["ProjectId"];
-            project_name: string;
-            project_slug: string;
-            role: components["schemas"]["Role"];
-            user_id: components["schemas"]["UserId"];
-        };
+        AclSubjectType: "role" | "user";
+        /**
+         * @description Principal category recorded in audit logs.
+         * @enum {string}
+         */
+        ActorType: "user" | "api_key" | "system";
         AdminUsageResponse: {
+            /** Format: int64 */
+            acl_rule_count: number;
             /** Format: int64 */
             active_api_key_count: number;
             /** Format: int64 */
-            bucket_count: number;
+            active_dir_count: number;
+            /** Format: int64 */
+            active_file_count: number;
+            /** Format: int64 */
+            active_user_count: number;
             cache: components["schemas"]["CacheStatsDto"];
-            quota: components["schemas"]["QuotaUsageDto"];
+            /** Format: int64 */
+            deleting_node_count: number;
+            storage_bucket: string;
+            system_quota: components["schemas"]["QuotaScopeDto"];
+            /** Format: int64 */
+            user_count: number;
         };
         ApiKeyDto: {
-            /** @description `["*"]` represents access to all buckets in the project (stored as SQL `NULL`). */
-            allowed_bucket_ids: string[];
-            allowed_prefixes?: string[] | null;
+            /** @description Empty array means no extra prefix restriction beyond the owning user's effective permission. */
+            allowed_prefixes: string[];
             /** Format: date-time */
             created_at: string;
             environment: components["schemas"]["ApiKeyEnvironment"];
@@ -423,13 +507,13 @@ export interface components {
             /** Format: date-time */
             last_used_at?: string | null;
             name: string;
+            permission: components["schemas"]["Permission"];
             prefix: string;
-            project_id: components["schemas"]["ProjectId"];
             /** Format: date-time */
             revoked_at?: string | null;
-            scopes: string[];
             /** Format: date-time */
             updated_at: string;
+            user_id: components["schemas"]["UserId"];
         };
         /**
          * @description API key environment prefix (`fapi_live_...` vs `fapi_test_...`).
@@ -448,42 +532,40 @@ export interface components {
             actor_type: components["schemas"]["ActorType"];
             /** Format: date-time */
             created_at: string;
-            diff?: unknown;
             /** Format: uuid */
             id: string;
             ip?: string | null;
-            project_id?: components["schemas"]["ProjectId"] | null;
+            metadata?: unknown;
+            outcome: components["schemas"]["AuditOutcome"];
             request_id?: string | null;
             /** Format: uuid */
             resource_id?: string | null;
+            resource_path?: string | null;
             resource_type: string;
             user_agent?: string | null;
         };
-        BucketDto: {
-            allowed_mime_types?: string[] | null;
-            cors_origins: string[];
-            /** Format: date-time */
-            created_at: string;
-            /** Format: int64 */
-            default_ttl_seconds?: number | null;
-            id: components["schemas"]["BucketId"];
-            /** Format: int64 */
-            max_file_bytes: number;
-            name: string;
-            path_uniqueness: boolean;
-            project_id: components["schemas"]["ProjectId"];
-            region: string;
-            /** Format: date-time */
-            updated_at: string;
-            /** Format: int32 */
-            version: number;
-            visibility: components["schemas"]["Visibility"];
-        };
         /**
-         * @description Prefixed logical bucket identifier (`bkt_<uuidv7>`).
-         * @example bkt_01950f4c-8d2a-7c3b-9e1f-2a3b4c5d6e7f
+         * @description Outcome recorded in audit logs.
+         * @enum {string}
          */
-        BucketId: string;
+        AuditOutcome: "success" | "denied" | "error";
+        AuthMeResponse: {
+            csrf_token: string;
+            display_name?: string | null;
+            email: string;
+            /** Format: int64 */
+            file_count: number;
+            handle: string;
+            home_path: string;
+            /** Format: int64 */
+            quota_bytes: number;
+            /** Format: int64 */
+            reserved_bytes: number;
+            role: components["schemas"]["Role"];
+            /** Format: int64 */
+            used_bytes: number;
+            user_id: components["schemas"]["UserId"];
+        };
         CacheStatsDto: {
             /** Format: int64 */
             hits: number;
@@ -497,7 +579,7 @@ export interface components {
             misses: number;
         };
         /**
-         * @description Provenance of a file's SHA-256 checksum value.
+         * @description Provenance of a file node's SHA-256 checksum value.
          * @enum {string}
          */
         ChecksumSource: "client_declared" | "verified_async" | "verified_proxy";
@@ -507,45 +589,61 @@ export interface components {
          */
         ContentDisposition: "inline" | "attachment";
         CreateApiKeyRequest: {
-            /** @description Omit or pass `["*"]` to allow all buckets in the project. */
-            allowed_bucket_ids?: string[] | null;
-            allowed_prefixes?: string[] | null;
+            /** @description Optional directory prefix allowlist; empty means no extra restriction beyond owning user. */
+            allowed_prefixes?: string[];
             environment?: components["schemas"]["ApiKeyEnvironment"];
             /** Format: date-time */
             expires_at?: string | null;
             name: string;
-            scopes: string[];
+            /** @description Must be `read` or `write`. */
+            permission: components["schemas"]["Permission"];
         };
         CreateApiKeyResponse: {
             api_key: components["schemas"]["ApiKeyDto"];
             /** @description Full plaintext secret (`fapi_{live|test}_{prefix}_{secret}`). Returned only once on creation. */
             secret: string;
         };
-        CreateBucketRequest: {
-            allowed_mime_types?: string[] | null;
-            cors_origins?: string[];
+        CreateDirectoryAclRequest: {
+            path_prefix: string;
+            permission: components["schemas"]["Permission"];
+            subject_role?: components["schemas"]["Role"] | null;
+            subject_type: components["schemas"]["AclSubjectType"];
+            subject_user_id?: components["schemas"]["UserId"] | null;
+        };
+        DeleteNodeResponse: {
             /** Format: int64 */
-            default_ttl_seconds?: number | null;
+            deleted_files: number;
             /** Format: int64 */
-            max_file_bytes?: number | null;
-            name: string;
-            path_uniqueness?: boolean;
-            region?: string | null;
-            visibility?: components["schemas"]["Visibility"];
+            deleted_nodes: number;
+            path: string;
+            status: components["schemas"]["NodeStatus"];
         };
         /**
-         * @description Unified reason why a file left active storage or never reached `ready`.
+         * @description Reason a VFS node left active storage.
          * @enum {string}
          */
-        DeletionReason: "user_deleted" | "expired" | "upload_aborted" | "upload_expired" | "policy_violation" | "quota_mismatch";
+        DeletionReason: "user_deleted" | "overwritten" | "expired" | "policy_violation" | "quota_mismatch";
         /**
          * @description Whether a download is served through the foyer cache listener or directly from object storage.
          * @enum {string}
          */
         DeliveryMode: "cache" | "direct";
+        DirectoryAclDto: {
+            /** Format: date-time */
+            created_at: string;
+            id: components["schemas"]["AclId"];
+            path_prefix: string;
+            permission: components["schemas"]["Permission"];
+            subject_role?: components["schemas"]["Role"] | null;
+            subject_type: components["schemas"]["AclSubjectType"];
+            subject_user_id?: components["schemas"]["UserId"] | null;
+            /** Format: date-time */
+            updated_at: string;
+        };
         DownloadUrlRequest: {
             disposition?: components["schemas"]["ContentDisposition"] | null;
             filename?: string | null;
+            path: string;
             /** Format: int64 */
             ttl_seconds?: number | null;
         };
@@ -562,46 +660,41 @@ export interface components {
             field: string;
             message: string;
         };
-        FileDto: {
-            bucket_id: components["schemas"]["BucketId"];
+        FsListResponse: {
+            data: components["schemas"]["FsNodeDto"][];
+            effective_permission: components["schemas"]["Permission"];
+            page: components["schemas"]["PageMeta"];
+            path: string;
+        };
+        FsNodeDto: {
             checksum_sha256?: string | null;
             checksum_source?: components["schemas"]["ChecksumSource"] | null;
             checksum_verified: boolean;
-            content_type: string;
+            content_type?: string | null;
             /** Format: date-time */
             created_at: string;
-            /** Format: uuid */
-            created_by_id?: string | null;
-            created_by_type: components["schemas"]["ActorType"];
             /** Format: date-time */
             deleted_at?: string | null;
             deletion_reason?: components["schemas"]["DeletionReason"] | null;
             etag?: string | null;
             /** Format: date-time */
             expires_at?: string | null;
-            filename: string;
-            id: components["schemas"]["FileId"];
+            id: components["schemas"]["NodeId"];
+            is_system: boolean;
+            kind: components["schemas"]["NodeKind"];
             metadata: unknown;
-            path?: string | null;
-            project_id: components["schemas"]["ProjectId"];
+            name: string;
+            owner_user_id?: components["schemas"]["UserId"] | null;
+            parent_path?: string | null;
+            path: string;
             /** Format: int64 */
             size_bytes: number;
-            status: components["schemas"]["FileStatus"];
+            status: components["schemas"]["NodeStatus"];
             /** Format: date-time */
             updated_at: string;
             /** Format: int32 */
             version: number;
         };
-        /**
-         * @description Prefixed file identifier (`file_<uuidv7>`).
-         * @example file_01950f4c-8d2a-7c3b-9e1f-2a3b4c5d6e7f
-         */
-        FileId: string;
-        /**
-         * @description Lifecycle status of a logical file record.
-         * @enum {string}
-         */
-        FileStatus: "pending" | "ready" | "deleting" | "deleted";
         JobDto: {
             /** Format: int32 */
             attempts: number;
@@ -628,6 +721,32 @@ export interface components {
          * @enum {string}
          */
         JobStatus: "pending" | "running" | "done" | "dead";
+        LogoutResponse: {
+            end_session_url?: string | null;
+        };
+        MkdirRequest: {
+            path: string;
+        };
+        MoveNodeRequest: {
+            from_path: string;
+            overwrite?: boolean;
+            to_path: string;
+        };
+        /**
+         * @description Prefixed virtual filesystem node identifier (`node_<uuidv7>`).
+         * @example node_01950f4c-8d2a-7c3b-9e1f-2a3b4c5d6e7f
+         */
+        NodeId: string;
+        /**
+         * @description Virtual filesystem node kind.
+         * @enum {string}
+         */
+        NodeKind: "dir" | "file";
+        /**
+         * @description Lifecycle status of a virtual filesystem node.
+         * @enum {string}
+         */
+        NodeStatus: "active" | "deleting" | "deleted";
         OidcConfigResponse: {
             authorize_url: string;
             enabled: boolean;
@@ -643,9 +762,8 @@ export interface components {
         /** @description Generic cursor-paginated response envelope. */
         PageResponse_ApiKeyDto: {
             data: {
-                /** @description `["*"]` represents access to all buckets in the project (stored as SQL `NULL`). */
-                allowed_bucket_ids: string[];
-                allowed_prefixes?: string[] | null;
+                /** @description Empty array means no extra prefix restriction beyond the owning user's effective permission. */
+                allowed_prefixes: string[];
                 /** Format: date-time */
                 created_at: string;
                 environment: components["schemas"]["ApiKeyEnvironment"];
@@ -655,13 +773,13 @@ export interface components {
                 /** Format: date-time */
                 last_used_at?: string | null;
                 name: string;
+                permission: components["schemas"]["Permission"];
                 prefix: string;
-                project_id: components["schemas"]["ProjectId"];
                 /** Format: date-time */
                 revoked_at?: string | null;
-                scopes: string[];
                 /** Format: date-time */
                 updated_at: string;
+                user_id: components["schemas"]["UserId"];
             }[];
             page: components["schemas"]["PageMeta"];
         };
@@ -674,74 +792,17 @@ export interface components {
                 actor_type: components["schemas"]["ActorType"];
                 /** Format: date-time */
                 created_at: string;
-                diff?: unknown;
                 /** Format: uuid */
                 id: string;
                 ip?: string | null;
-                project_id?: components["schemas"]["ProjectId"] | null;
+                metadata?: unknown;
+                outcome: components["schemas"]["AuditOutcome"];
                 request_id?: string | null;
                 /** Format: uuid */
                 resource_id?: string | null;
+                resource_path?: string | null;
                 resource_type: string;
                 user_agent?: string | null;
-            }[];
-            page: components["schemas"]["PageMeta"];
-        };
-        /** @description Generic cursor-paginated response envelope. */
-        PageResponse_BucketDto: {
-            data: {
-                allowed_mime_types?: string[] | null;
-                cors_origins: string[];
-                /** Format: date-time */
-                created_at: string;
-                /** Format: int64 */
-                default_ttl_seconds?: number | null;
-                id: components["schemas"]["BucketId"];
-                /** Format: int64 */
-                max_file_bytes: number;
-                name: string;
-                path_uniqueness: boolean;
-                project_id: components["schemas"]["ProjectId"];
-                region: string;
-                /** Format: date-time */
-                updated_at: string;
-                /** Format: int32 */
-                version: number;
-                visibility: components["schemas"]["Visibility"];
-            }[];
-            page: components["schemas"]["PageMeta"];
-        };
-        /** @description Generic cursor-paginated response envelope. */
-        PageResponse_FileDto: {
-            data: {
-                bucket_id: components["schemas"]["BucketId"];
-                checksum_sha256?: string | null;
-                checksum_source?: components["schemas"]["ChecksumSource"] | null;
-                checksum_verified: boolean;
-                content_type: string;
-                /** Format: date-time */
-                created_at: string;
-                /** Format: uuid */
-                created_by_id?: string | null;
-                created_by_type: components["schemas"]["ActorType"];
-                /** Format: date-time */
-                deleted_at?: string | null;
-                deletion_reason?: components["schemas"]["DeletionReason"] | null;
-                etag?: string | null;
-                /** Format: date-time */
-                expires_at?: string | null;
-                filename: string;
-                id: components["schemas"]["FileId"];
-                metadata: unknown;
-                path?: string | null;
-                project_id: components["schemas"]["ProjectId"];
-                /** Format: int64 */
-                size_bytes: number;
-                status: components["schemas"]["FileStatus"];
-                /** Format: date-time */
-                updated_at: string;
-                /** Format: int32 */
-                version: number;
             }[];
             page: components["schemas"]["PageMeta"];
         };
@@ -770,29 +831,50 @@ export interface components {
             }[];
             page: components["schemas"]["PageMeta"];
         };
-        PatchApiKeyRequest: {
-            allowed_bucket_ids?: string[] | null;
-            allowed_prefixes?: string[] | null;
-            /** Format: date-time */
-            expires_at?: string | null;
-            name?: string | null;
-            scopes?: string[] | null;
+        /** @description Generic cursor-paginated response envelope. */
+        PageResponse_UserDto: {
+            data: {
+                /** Format: date-time */
+                created_at: string;
+                display_name?: string | null;
+                email: string;
+                email_verified: boolean;
+                /** Format: int64 */
+                file_count: number;
+                handle: string;
+                home_path: string;
+                id: components["schemas"]["UserId"];
+                is_active: boolean;
+                /** Format: int64 */
+                quota_bytes: number;
+                /** Format: int64 */
+                reserved_bytes: number;
+                role: components["schemas"]["Role"];
+                /** Format: date-time */
+                updated_at: string;
+                /** Format: int64 */
+                used_bytes: number;
+            }[];
+            page: components["schemas"]["PageMeta"];
         };
-        PatchBucketRequest: {
-            allowed_mime_types?: string[] | null;
-            cors_origins?: string[] | null;
+        PatchUserRequest: {
+            display_name?: string | null;
+            is_active?: boolean | null;
             /** Format: int64 */
-            default_ttl_seconds?: number | null;
-            /** Format: int64 */
-            max_file_bytes?: number | null;
-            path_uniqueness?: boolean | null;
+            quota_bytes?: number | null;
+            role?: components["schemas"]["Role"] | null;
         };
-        PatchFileRequest: {
-            /** Format: date-time */
-            expires_at?: string | null;
-            filename?: string | null;
-            metadata?: unknown;
-            visibility?: components["schemas"]["Visibility"] | null;
+        /**
+         * @description Directory-level permission evaluated for VFS paths and API keys.
+         * @enum {string}
+         */
+        Permission: "none" | "read" | "write";
+        PermissionCheckResponse: {
+            effective_permission: components["schemas"]["Permission"];
+            matched_rule?: components["schemas"]["DirectoryAclDto"] | null;
+            path: string;
+            source: string;
+            user_id: components["schemas"]["UserId"];
         };
         /** @description RFC 9457 Problem Details payload returned for all API errors (`application/problem+json`). */
         ProblemDetails: {
@@ -807,42 +889,33 @@ export interface components {
             title: string;
             type: string;
         };
-        /**
-         * @description Prefixed project identifier (`proj_<uuidv7>`).
-         * @example proj_01950f4c-8d2a-7c3b-9e1f-2a3b4c5d6e7f
-         */
-        ProjectId: string;
-        QuotaUsageDto: {
-            /** Format: int64 */
-            deleting_file_count: number;
+        QuotaScopeDto: {
             /** Format: int64 */
             file_count: number;
-            /** Format: int32 */
-            max_concurrent_pending_uploads: number;
-            project_id: components["schemas"]["ProjectId"];
             /** Format: int64 */
             quota_bytes: number;
-            /** Format: int64 */
-            quota_file_count?: number | null;
-            /** Format: int64 */
-            quota_max_file_bytes: number;
             /** Format: int64 */
             reserved_bytes: number;
             /** Format: int64 */
             reserved_file_count: number;
+            scope_key: string;
             /** Format: date-time */
             updated_at: string;
             /** Format: int64 */
             used_bytes: number;
         };
         /**
-         * @description Project membership RBAC role.
+         * @description System-wide user role.
          * @enum {string}
          */
-        Role: "owner" | "admin" | "developer" | "viewer";
+        Role: "admin" | "member";
         UploadCompleteRequest: {
             checksum_sha256?: string | null;
             etag?: string | null;
+        };
+        UploadCompleteResponse: {
+            node: components["schemas"]["FsNodeDto"];
+            overwritten: boolean;
         };
         /**
          * @description Prefixed upload session identifier (`upl_<uuidv7>`).
@@ -850,29 +923,31 @@ export interface components {
          */
         UploadId: string;
         UploadInitRequest: {
-            bucket_id: components["schemas"]["BucketId"];
             checksum_sha256?: string | null;
-            content_type: string;
-            filename: string;
+            /** @description Optional MIME type; inferred from `path` via `mime_guess` (fallback `application/octet-stream`). */
+            content_type?: string | null;
             metadata?: unknown;
-            mode?: components["schemas"]["UploadMode"] | null;
-            path?: string | null;
+            /** @description Defaults to `true` (atomically replaces an existing file at `path`). */
+            overwrite?: boolean;
+            path: string;
             /** Format: int64 */
             size_bytes: number;
             /** Format: int64 */
             ttl_seconds?: number | null;
         };
         UploadInitResponse: {
-            file_id: components["schemas"]["FileId"];
+            content_type: string;
+            overwrite: boolean;
             status: components["schemas"]["UploadStatus"];
+            target_path: string;
             upload: components["schemas"]["UploadInstruction"];
             upload_id: components["schemas"]["UploadId"];
         };
-        /** @description Discriminated upload instruction returned by `POST /v1/uploads`. */
+        /** @description Discriminated upload instruction returned by `POST /v1/fs/uploads`. */
         UploadInstruction: {
             /** Format: date-time */
             expires_at: string;
-            /** @description Headers the client MUST send on the PUT request (never includes Content-Length). */
+            /** @description Headers the client MUST send on the PUT request (never includes `Content-Length`). */
             headers: {
                 [key: string]: string;
             };
@@ -880,55 +955,61 @@ export interface components {
             /** @enum {string} */
             mode: "single";
             url: string;
-        } | {
-            /** Format: date-time */
-            expires_at: string;
-            /** @enum {string} */
-            mode: "multipart";
-            /** Format: int64 */
-            part_size_bytes: number;
-            /** Format: int32 */
-            total_parts: number;
         };
-        /**
-         * @description Upload ingestion strategy for an upload session.
-         * @enum {string}
-         */
-        UploadMode: "single" | "multipart" | "proxy";
         UploadSessionDto: {
-            bucket_id: components["schemas"]["BucketId"];
             /** Format: date-time */
             completed_at?: string | null;
             /** Format: date-time */
             created_at: string;
+            declared_checksum_sha256?: string | null;
             declared_content_type: string;
             /** Format: int64 */
             declared_size_bytes: number;
             /** Format: date-time */
             expires_at: string;
-            file_id: components["schemas"]["FileId"];
             id: components["schemas"]["UploadId"];
-            mode: components["schemas"]["UploadMode"];
-            project_id: components["schemas"]["ProjectId"];
+            node_id?: components["schemas"]["NodeId"] | null;
+            overwrite: boolean;
             status: components["schemas"]["UploadStatus"];
+            target_path: string;
+            /** Format: int64 */
+            ttl_seconds?: number | null;
             /** Format: date-time */
             updated_at: string;
+            user_id: components["schemas"]["UserId"];
         };
         /**
          * @description State machine status for an upload session.
          * @enum {string}
          */
         UploadStatus: "pending" | "completing" | "completed" | "aborted" | "expired";
+        UserDto: {
+            /** Format: date-time */
+            created_at: string;
+            display_name?: string | null;
+            email: string;
+            email_verified: boolean;
+            /** Format: int64 */
+            file_count: number;
+            handle: string;
+            home_path: string;
+            id: components["schemas"]["UserId"];
+            is_active: boolean;
+            /** Format: int64 */
+            quota_bytes: number;
+            /** Format: int64 */
+            reserved_bytes: number;
+            role: components["schemas"]["Role"];
+            /** Format: date-time */
+            updated_at: string;
+            /** Format: int64 */
+            used_bytes: number;
+        };
         /**
          * @description Prefixed user identifier (`usr_<uuidv7>`).
          * @example usr_01950f4c-8d2a-7c3b-9e1f-2a3b4c5d6e7f
          */
         UserId: string;
-        /**
-         * @description Access visibility mode for a logical bucket.
-         * @enum {string}
-         */
-        Visibility: "private" | "public";
     };
     responses: never;
     parameters: never;
@@ -938,13 +1019,171 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
-    listAuditLogs: {
+    adminListAcls: {
+        parameters: {
+            query?: {
+                path_prefix?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Directory ACL rules */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DirectoryAclDto"][];
+                };
+            };
+            /** @description Invalid path_prefix */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Admin session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    adminCreateAcl: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateDirectoryAclRequest"];
+            };
+        };
+        responses: {
+            /** @description ACL rule created or updated */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DirectoryAclDto"];
+                };
+            };
+            /** @description Invalid rule */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Admin session + CSRF required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Target user not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    adminDeleteAcl: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Prefixed ACL rule identifier */
+                acl_id: components["schemas"]["AclId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description ACL rule deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Admin session + CSRF required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description ACL rule not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    adminListAuditLogs: {
         parameters: {
             query?: {
                 limit?: number;
                 cursor?: string;
                 resource_type?: string;
                 resource_id?: string;
+                resource_path?: string;
             };
             header?: never;
             path?: never;
@@ -979,7 +1218,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description API keys rejected */
+            /** @description Admin session required */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -990,126 +1229,7 @@ export interface operations {
             };
         };
     };
-    adminLogout: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Logged out */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AdminLogoutResponse"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Invalid CSRF token or API key rejected */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-        };
-    };
-    adminOidcCallback: {
-        parameters: {
-            query?: {
-                code?: string;
-                state?: string;
-                error?: string;
-                error_description?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Redirect back to Admin UI (success or ?error=<code>) */
-            302: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    adminOidcConfig: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description OIDC login configuration */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["OidcConfigResponse"];
-                };
-            };
-        };
-    };
-    adminOidcStart: {
-        parameters: {
-            query?: {
-                redirect?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Redirect to OIDC identity provider */
-            302: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Upstream IdP discovery error */
-            502: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description OIDC not configured */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-        };
-    };
-    listJobs: {
+    adminListJobs: {
         parameters: {
             query?: {
                 status?: components["schemas"]["JobStatus"];
@@ -1150,7 +1270,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description API keys rejected */
+            /** @description Admin session required */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -1161,22 +1281,34 @@ export interface operations {
             };
         };
     };
-    adminMe: {
+    adminCheckPermission: {
         parameters: {
-            query?: never;
+            query: {
+                user_id: components["schemas"]["UserId"];
+                path: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description Current admin session */
+            /** @description Effective permission evaluation */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["AdminMeResponse"];
+                    "application/json": components["schemas"]["PermissionCheckResponse"];
+                };
+            };
+            /** @description Invalid path or user_id */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
             /** @description Unauthorized */
@@ -1188,8 +1320,17 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description API keys rejected */
+            /** @description Admin session required */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description User not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1199,7 +1340,7 @@ export interface operations {
             };
         };
     };
-    getAdminUsage: {
+    adminUsage: {
         parameters: {
             query?: never;
             header?: never;
@@ -1208,7 +1349,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Project usage and cache stats */
+            /** @description System usage and cache stats */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -1226,8 +1367,112 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description API keys rejected */
+            /** @description Admin session required */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    adminListUsers: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Paginated users */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PageResponse_UserDto"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Admin session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    adminPatchUser: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Prefixed user identifier */
+                user_id: components["schemas"]["UserId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PatchUserRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated user */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserDto"];
+                };
+            };
+            /** @description Invalid input */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Admin session + CSRF required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description User not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1249,7 +1494,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Paginated API keys */
+            /** @description Paginated user API keys */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -1267,7 +1512,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Forbidden */
+            /** @description Session required */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -1318,7 +1563,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Forbidden */
+            /** @description Session required or invalid CSRF token */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -1338,56 +1583,6 @@ export interface operations {
             };
             /** @description Idempotency payload mismatch */
             422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-        };
-    };
-    getApiKey: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Prefixed API key identifier */
-                key_id: components["schemas"]["ApiKeyId"];
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description API key metadata */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiKeyDto"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Not found */
-            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1425,7 +1620,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Forbidden */
+            /** @description Session required or invalid CSRF token */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -1434,7 +1629,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not found */
+            /** @description API key not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -1445,38 +1640,22 @@ export interface operations {
             };
         };
     };
-    patchApiKey: {
+    authLogout: {
         parameters: {
             query?: never;
             header?: never;
-            path: {
-                /** @description Prefixed API key identifier */
-                key_id: components["schemas"]["ApiKeyId"];
-            };
+            path?: never;
             cookie?: never;
         };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["PatchApiKeyRequest"];
-            };
-        };
+        requestBody?: never;
         responses: {
-            /** @description Updated API key metadata */
+            /** @description Logged out */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ApiKeyDto"];
-                };
-            };
-            /** @description Invalid input */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                    "application/json": components["schemas"]["LogoutResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -1488,17 +1667,8 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Forbidden */
+            /** @description Invalid CSRF token or API key rejected */
             403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Not found */
-            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1508,11 +1678,51 @@ export interface operations {
             };
         };
     };
-    listBuckets: {
+    authMe: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current authenticated session */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthMeResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description API keys rejected */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    authOidcCallback: {
         parameters: {
             query?: {
-                limit?: number;
-                cursor?: string;
+                code?: string;
+                state?: string;
+                error?: string;
+                error_description?: string;
             };
             header?: never;
             path?: never;
@@ -1520,291 +1730,39 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Paginated buckets */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PageResponse_BucketDto"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-        };
-    };
-    createBucket: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateBucketRequest"];
-            };
-        };
-        responses: {
-            /** @description Created bucket */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["BucketDto"];
-                };
-            };
-            /** @description Invalid input */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Bucket already exists or idempotency in progress */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Idempotency payload mismatch */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-        };
-    };
-    getBucket: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Prefixed bucket identifier */
-                bucket_id: components["schemas"]["BucketId"];
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Bucket details */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["BucketDto"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-        };
-    };
-    deleteBucket: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Prefixed bucket identifier */
-                bucket_id: components["schemas"]["BucketId"];
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Bucket deleted */
-            204: {
+            /** @description Redirect back to UI (success or ?error=<code>) */
+            302: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Bucket is not empty */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
         };
     };
-    patchBucket: {
+    authOidcConfig: {
         parameters: {
             query?: never;
             header?: never;
-            path: {
-                /** @description Prefixed bucket identifier */
-                bucket_id: components["schemas"]["BucketId"];
-            };
+            path?: never;
             cookie?: never;
         };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["PatchBucketRequest"];
-            };
-        };
+        requestBody?: never;
         responses: {
-            /** @description Updated bucket */
+            /** @description OIDC login configuration */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["BucketDto"];
-                };
-            };
-            /** @description Invalid input */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description If-Match ETag mismatch */
-            412: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                    "application/json": components["schemas"]["OidcConfigResponse"];
                 };
             };
         };
     };
-    listFiles: {
+    authOidcStart: {
         parameters: {
             query?: {
-                bucket_id?: string;
-                prefix?: string;
-                status?: components["schemas"]["FileStatus"];
-                limit?: number;
-                cursor?: string;
+                redirect?: string;
             };
             header?: never;
             path?: never;
@@ -1812,148 +1770,15 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Paginated files */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PageResponse_FileDto"];
-                };
-            };
-            /** @description Invalid query parameter */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-        };
-    };
-    proxyUploadFile: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description File uploaded and verified inline */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["FileDto"];
-                };
-            };
-            /** @description Invalid multipart payload */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Proxy uploads disabled, forbidden, or quota exceeded */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Path conflict */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Payload exceeds PROXY_UPLOAD_MAX_BYTES */
-            413: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Checksum mismatch */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-        };
-    };
-    getFile: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Prefixed file identifier */
-                file_id: components["schemas"]["FileId"];
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description File metadata */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["FileDto"];
-                };
-            };
-            /** @description Not Modified */
-            304: {
+            /** @description Redirect to OIDC identity provider */
+            302: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
-            /** @description Unauthorized */
-            401: {
+            /** @description Upstream IdP discovery error */
+            502: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1961,17 +1786,8 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description File not found */
-            404: {
+            /** @description OIDC not configured */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1981,91 +1797,30 @@ export interface operations {
             };
         };
     };
-    deleteFile: {
+    fsDelete: {
         parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Prefixed file identifier */
-                file_id: components["schemas"]["FileId"];
+            query: {
+                /** @description Virtual filesystem path to delete (supports `/me` and `/me/...`). */
+                path: string;
+                /** @description Required to be `true` when deleting non-empty directories. */
+                recursive?: boolean;
             };
+            header?: never;
+            path?: never;
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description Deletion accepted and queued */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["FileDto"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description File not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Pending upload must be aborted instead */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-        };
-    };
-    patchFile: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Prefixed file identifier */
-                file_id: components["schemas"]["FileId"];
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["PatchFileRequest"];
-            };
-        };
-        responses: {
-            /** @description Updated file metadata */
+            /** @description Node deleted or scheduled for hard delete */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["FileDto"];
+                    "application/json": components["schemas"]["DeleteNodeResponse"];
                 };
             };
-            /** @description Invalid input */
+            /** @description Invalid path */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -2083,7 +1838,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Forbidden */
+            /** @description Permission denied or system path protected */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -2092,7 +1847,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description File not found */
+            /** @description Path not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -2101,17 +1856,8 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description If-Match ETag mismatch */
-            412: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Visibility change not supported in MVP */
-            422: {
+            /** @description Directory not empty */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2121,19 +1867,21 @@ export interface operations {
             };
         };
     };
-    getFileContent: {
+    fsGetContent: {
         parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Prefixed file identifier */
-                file_id: components["schemas"]["FileId"];
+            query: {
+                /** @description File path to fetch (supports `/me` and `/me/...`). */
+                path: string;
+                disposition?: components["schemas"]["ContentDisposition"];
+                filename?: string;
             };
+            header?: never;
+            path?: never;
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description File bytes (forced attachment) */
+            /** @description File bytes */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2147,7 +1895,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description Redirect to direct object storage presigned GET */
+            /** @description Redirect to direct presigned storage GET for large files */
             302: {
                 headers: {
                     [name: string]: unknown;
@@ -2170,7 +1918,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Forbidden */
+            /** @description Permission denied */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -2179,7 +1927,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description File not found or not ready */
+            /** @description File not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -2188,28 +1936,120 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Range Not Satisfiable */
-            416: {
+        };
+    };
+    fsPutContent: {
+        parameters: {
+            query: {
+                /** @description Destination file path (supports `/me` and `/me/...`). */
+                path: string;
+                /** @description Defaults to `true` (atomically replaces existing file). */
+                overwrite?: boolean;
+                /** @description Optional expected lowercase SHA-256 hex digest. */
+                checksum_sha256?: string;
+                /** @description Optional TTL in seconds before automatic expiration. */
+                ttl_seconds?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Raw file bytes */
+        requestBody: {
+            content: {
+                "application/octet-stream": number[];
+            };
+        };
+        responses: {
+            /** @description Existing file overwritten */
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["FsNodeDto"];
+                };
+            };
+            /** @description New file created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FsNodeDto"];
+                };
+            };
+            /** @description Invalid input */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Permission denied or quota exceeded */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Path conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Payload too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Checksum mismatch */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
             };
         };
     };
-    headFileContent: {
+    fsHeadContent: {
         parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Prefixed file identifier */
-                file_id: components["schemas"]["FileId"];
+            query: {
+                /** @description File path to fetch (supports `/me` and `/me/...`). */
+                path: string;
+                disposition?: components["schemas"]["ContentDisposition"];
+                filename?: string;
             };
+            header?: never;
+            path?: never;
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description File headers (forced attachment) */
+            /** @description File headers */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2232,7 +2072,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Forbidden */
+            /** @description Permission denied */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -2241,7 +2081,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description File not found or not ready */
+            /** @description File not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -2252,14 +2092,11 @@ export interface operations {
             };
         };
     };
-    createDownloadUrl: {
+    fsCreateDownloadUrl: {
         parameters: {
             query?: never;
             header?: never;
-            path: {
-                /** @description Prefixed file identifier */
-                file_id: components["schemas"]["FileId"];
-            };
+            path?: never;
             cookie?: never;
         };
         requestBody: {
@@ -2277,6 +2114,15 @@ export interface operations {
                     "application/json": components["schemas"]["DownloadUrlResponse"];
                 };
             };
+            /** @description Invalid path or directory */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
             /** @description Unauthorized */
             401: {
                 headers: {
@@ -2286,7 +2132,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Forbidden */
+            /** @description Permission denied */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -2295,7 +2141,263 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description File not found or not ready */
+            /** @description File not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    fsList: {
+        parameters: {
+            query?: {
+                /** @description Directory path to list (supports `/me` and `/me/...`; defaults to `/`). */
+                path?: string;
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Directory listing with effective_permission */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FsListResponse"];
+                };
+            };
+            /** @description Invalid path or not a directory */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Directory not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    fsMkdir: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MkdirRequest"];
+            };
+        };
+        responses: {
+            /** @description Directory created or already exists */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FsNodeDto"];
+                };
+            };
+            /** @description Invalid path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Ancestor path is a file */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    fsMove: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MoveNodeRequest"];
+            };
+        };
+        responses: {
+            /** @description Node moved */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FsNodeDto"];
+                };
+            };
+            /** @description Invalid move target */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Permission denied or system path protected */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Source not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Destination already exists */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    fsStat: {
+        parameters: {
+            query: {
+                /** @description Virtual filesystem path (supports `/me` and `/me/...`). */
+                path: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Node metadata */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FsNodeDto"];
+                };
+            };
+            /** @description Not Modified */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid path */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Node not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -2319,7 +2421,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Upload session initialized with presigned PUT instructions */
+            /** @description Upload session initialized with presigned PUT */
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -2328,7 +2430,7 @@ export interface operations {
                     "application/json": components["schemas"]["UploadInitResponse"];
                 };
             };
-            /** @description Invalid upload request */
+            /** @description Invalid request */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -2346,7 +2448,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Forbidden or quota exceeded */
+            /** @description Permission denied or quota exceeded */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -2355,8 +2457,17 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Path conflict or idempotency in progress */
+            /** @description Path conflict or idempotency key in progress */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Exceeds max single upload size */
+            413: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2373,17 +2484,8 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Too many concurrent pending uploads */
+            /** @description Too many pending uploads */
             429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Multipart upload reserved for V1 */
-            501: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2423,8 +2525,40 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Forbidden */
-            403: {
+            /** @description Upload session not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    deleteUpload: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Prefixed upload session identifier */
+                upload_id: components["schemas"]["UploadId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Upload aborted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UploadSessionDto"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2434,6 +2568,15 @@ export interface operations {
             };
             /** @description Upload session not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Upload already completed or completing */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2455,24 +2598,17 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Upload session aborted */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Unauthorized */
-            401: {
+            /** @description Upload aborted */
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                    "application/json": components["schemas"]["UploadSessionDto"];
                 };
             };
-            /** @description Forbidden */
-            403: {
+            /** @description Unauthorized */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2516,22 +2652,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Committed ready file metadata */
+            /** @description Upload completed */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["FileDto"];
-                };
-            };
-            /** @description Invalid request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                    "application/json": components["schemas"]["UploadCompleteResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -2543,7 +2670,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Forbidden */
+            /** @description Permission denied */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -2561,7 +2688,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Staging object missing, expired, or completing */
+            /** @description Upload expired, closed, or staging object missing */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -2570,49 +2697,8 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Quota mismatch, policy violation, or checksum mismatch */
+            /** @description Size/MIME/checksum mismatch */
             422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-        };
-    };
-    presignUploadParts: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Prefixed upload session identifier */
-                upload_id: components["schemas"]["UploadId"];
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Multipart uploads are reserved for V1 */
-            501: {
                 headers: {
                     [name: string]: unknown;
                 };

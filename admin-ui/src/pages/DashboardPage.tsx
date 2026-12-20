@@ -2,15 +2,16 @@ import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   Activity,
-  Database,
   Files,
-  HardDrive,
+  Folder,
   KeyRound,
   RefreshCw,
+  ShieldCheck,
   Terminal,
+  Users,
   Zap,
 } from 'lucide-react';
-import { getAdminUsage, getHealthReady, listBuckets, listJobs } from '@/api/endpoints';
+import { getAdminUsage, getHealthReady, listJobs } from '@/api/endpoints';
 import { formatBytes, formatDateTime, formatPercent } from '@/lib/format';
 import { Button } from '@/components/ui/button';
 import {
@@ -47,36 +48,41 @@ export function DashboardPage() {
     refetchInterval: 15_000,
   });
 
-  const bucketsQuery = useQuery({
-    queryKey: ['buckets-snippet'],
-    queryFn: () => listBuckets({ limit: 1 }),
-  });
-
   const apiBase = useMemo(() => {
     const configured = import.meta.env.VITE_API_BASE_URL as string | undefined;
     return (configured || window.location.origin).replace(/\/+$/, '');
   }, []);
 
-  const firstBucketId = bucketsQuery.data?.data[0]?.id ?? 'bkt_YOUR_BUCKET_ID';
-
   const curlSnippet = useMemo(
     () =>
-      `# 1. Initialize direct Presigned PUT upload (returns staging URL & headers)
-RESP=$(curl -sS -X POST "${apiBase}/v1/uploads" \\
+      `# 1. List your home directory (/me expands to /users/{handle})
+curl -sS "${apiBase}/v1/fs/list?path=/me" \\
+  -H "Authorization: Bearer fapi_live_YOUR_API_KEY"
+
+# 2. 1-step small file upload (overwrite defaults to true)
+curl -sS -X PUT "${apiBase}/v1/fs/content?path=/me/hello.txt" \\
+  -H "Authorization: Bearer fapi_live_YOUR_API_KEY" \\
+  -H "Content-Type: text/plain" \\
+  --data-binary "hello vfs"
+
+# 3. Direct Presigned PUT upload (staging/ -> atomic promote to fs_nodes)
+RESP=$(curl -sS -X POST "${apiBase}/v1/fs/uploads" \\
   -H "Authorization: Bearer fapi_live_YOUR_API_KEY" \\
   -H "Content-Type: application/json" \\
-  -d '{"bucket_id":"${firstBucketId}","filename":"hello.txt","content_type":"text/plain","size_bytes":12}')
+  -d '{"path":"/me/report.pdf","size_bytes":1024}')
 UPLOAD_ID=$(echo "$RESP" | jq -r '.upload_id')
 PUT_URL=$(echo "$RESP" | jq -r '.upload.url')
-
-# 2. Upload bytes directly to B2 / RustFS (do NOT send Content-Length manually in browsers)
-curl -sS -X PUT "$PUT_URL" -H "Content-Type: text/plain" --data-binary "hello world\\n"
-
-# 3. Verify & promote staging/ object to immutable key
-curl -sS -X POST "${apiBase}/v1/uploads/\${UPLOAD_ID}/complete" \\
+curl -sS -X PUT "$PUT_URL" -H "Content-Type: application/pdf" --data-binary @report.pdf
+curl -sS -X POST "${apiBase}/v1/fs/uploads/\${UPLOAD_ID}/complete" \\
   -H "Authorization: Bearer fapi_live_YOUR_API_KEY" \\
-  -H "Content-Type: application/json" -d '{}'`,
-    [apiBase, firstBucketId],
+  -H "Content-Type: application/json" -d '{}'
+
+# 4. Generate a signed download URL (routed to foyer cache listener or direct presigned GET)
+curl -sS -X POST "${apiBase}/v1/fs/download-url" \\
+  -H "Authorization: Bearer fapi_live_YOUR_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"path":"/me/report.pdf","disposition":"attachment"}'`,
+    [apiBase],
   );
 
   const jobCounts = useMemo(() => {
@@ -88,7 +94,7 @@ curl -sS -X POST "${apiBase}/v1/uploads/\${UPLOAD_ID}/complete" \\
   }, [jobsQuery.data]);
 
   const usage = usageQuery.data;
-  const quota = usage?.quota;
+  const quota = usage?.system_quota;
   const cache = usage?.cache;
 
   const totalQuotaBytes = quota?.quota_bytes ?? 0;
@@ -105,10 +111,12 @@ curl -sS -X POST "${apiBase}/v1/uploads/\${UPLOAD_ID}/complete" \\
   const totalLookups = (cache?.hits ?? 0) + (cache?.misses ?? 0);
   const hitRatePct = totalLookups > 0 ? ((cache?.hits ?? 0) / totalLookups) * 100 : 0;
 
-  const dbOk = healthQuery.data?.db === 'ok' || healthQuery.data?.status === 'ok' || healthQuery.data?.status === 'ready';
+  const apiOk = Boolean(
+    healthQuery.data && (healthQuery.data.status === 'ok' || healthQuery.data.status === 'ready'),
+  );
+  const dbOk = healthQuery.data?.db === 'ok' || apiOk;
   const storageOk =
-    healthQuery.data?.storage === 'ok' ||
-    (!healthQuery.data?.storage && (healthQuery.data?.status === 'ok' || healthQuery.data?.status === 'ready'));
+    healthQuery.data?.storage === 'ok' || (!healthQuery.data?.storage && apiOk);
 
   const handleRefresh = () => {
     void usageQuery.refetch();
@@ -121,14 +129,22 @@ curl -sS -X POST "${apiBase}/v1/uploads/\${UPLOAD_ID}/complete" \\
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <HealthBadge
-            ok={Boolean(healthQuery.data && (healthQuery.data.status === 'ok' || healthQuery.data.status === 'ready'))}
+            ok={apiOk}
             label={`API: ${healthQuery.data?.status ?? (healthQuery.isLoading ? 'checking' : 'unreachable')}`}
           />
-          <HealthBadge ok={dbOk} label={`DB: ${healthQuery.data?.db ?? (dbOk ? 'ok' : 'unknown')}`} />
+          <HealthBadge
+            ok={dbOk}
+            label={`DB: ${healthQuery.data?.db ?? (dbOk ? 'ok' : 'unknown')}`}
+          />
           <HealthBadge
             ok={storageOk}
-            label={`B2 Storage: ${healthQuery.data?.storage ?? (storageOk ? 'ok' : 'unknown')}`}
+            label={`Storage: ${healthQuery.data?.storage ?? (storageOk ? 'ok' : 'unknown')}`}
           />
+          {usage?.storage_bucket && (
+            <Badge variant="outline" className="font-mono text-[11px]">
+              bucket: {usage.storage_bucket}
+            </Badge>
+          )}
         </div>
 
         <Button
@@ -148,7 +164,7 @@ curl -sS -X POST "${apiBase}/v1/uploads/\${UPLOAD_ID}/complete" \\
 
       {/* Top KPI Cards */}
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <Card className="py-5 gap-3">
+        <Card className="gap-3 py-5">
           <CardHeader className="px-5 pb-0">
             <CardDescription className="flex items-center gap-1.5 text-xs">
               <Files className="size-3.5" />
@@ -158,61 +174,63 @@ curl -sS -X POST "${apiBase}/v1/uploads/\${UPLOAD_ID}/complete" \\
               {usageQuery.isLoading ? (
                 <Skeleton className="h-7 w-16" />
               ) : (
-                quota?.file_count.toLocaleString()
+                (usage?.active_file_count ?? 0).toLocaleString()
               )}
             </CardTitle>
           </CardHeader>
           <CardContent className="px-5 text-xs text-muted-foreground tabular-nums">
-            {quota?.quota_file_count
-              ? `Limit: ${quota.quota_file_count.toLocaleString()} files`
-              : 'No file count limit configured'}
+            <span className="inline-flex items-center gap-1">
+              <Folder className="size-3" />
+              {(usage?.active_dir_count ?? 0).toLocaleString()} dirs
+            </span>{' '}
+            · {(usage?.deleting_node_count ?? 0).toLocaleString()} deleting
           </CardContent>
         </Card>
 
-        <Card className="py-5 gap-3">
+        <Card className="gap-3 py-5">
           <CardHeader className="px-5 pb-0">
             <CardDescription className="flex items-center gap-1.5 text-xs">
-              <HardDrive className="size-3.5" />
-              Pending Uploads
+              <Users className="size-3.5" />
+              Users
             </CardDescription>
             <CardTitle className="text-2xl tabular-nums">
               {usageQuery.isLoading ? (
-                <Skeleton className="h-7 w-20" />
+                <Skeleton className="h-7 w-16" />
               ) : (
                 <>
-                  {quota?.reserved_file_count ?? 0}
+                  {usage?.active_user_count ?? 0}
                   <span className="ml-1 text-sm font-normal text-muted-foreground">
-                    / {quota?.max_concurrent_pending_uploads ?? 0}
+                    / {usage?.user_count ?? 0}
                   </span>
                 </>
               )}
             </CardTitle>
           </CardHeader>
-          <CardContent className="px-5 text-xs text-muted-foreground tabular-nums">
-            {formatBytes(reservedBytes)} reserved · {quota?.deleting_file_count ?? 0} deleting
+          <CardContent className="px-5 text-xs text-muted-foreground">
+            Active OIDC accounts
           </CardContent>
         </Card>
 
-        <Card className="py-5 gap-3">
+        <Card className="gap-3 py-5">
           <CardHeader className="px-5 pb-0">
             <CardDescription className="flex items-center gap-1.5 text-xs">
-              <Database className="size-3.5" />
-              Logical Buckets
+              <ShieldCheck className="size-3.5" />
+              Custom ACL Rules
             </CardDescription>
             <CardTitle className="text-2xl tabular-nums">
               {usageQuery.isLoading ? (
                 <Skeleton className="h-7 w-12" />
               ) : (
-                usage?.bucket_count ?? 0
+                usage?.acl_rule_count ?? 0
               )}
             </CardTitle>
           </CardHeader>
-          <CardContent className="px-5 text-xs text-muted-foreground tabular-nums">
-            Max file size: {formatBytes(quota?.quota_max_file_bytes ?? 0)}
+          <CardContent className="px-5 text-xs text-muted-foreground">
+            Overrides built-in defaults
           </CardContent>
         </Card>
 
-        <Card className="py-5 gap-3">
+        <Card className="gap-3 py-5">
           <CardHeader className="px-5 pb-0">
             <CardDescription className="flex items-center gap-1.5 text-xs">
               <KeyRound className="size-3.5" />
@@ -232,13 +250,13 @@ curl -sS -X POST "${apiBase}/v1/uploads/\${UPLOAD_ID}/complete" \\
         </Card>
       </div>
 
-      {/* Quota Allocation Card */}
+      {/* System Quota Card */}
       <Card>
         <CardHeader>
-          <CardTitle className="text-base">Storage Quota Allocation</CardTitle>
+          <CardTitle className="text-base">System Quota Usage</CardTitle>
           <CardDescription>
-            Atomic PostgreSQL ledger tracking committed objects, reserved in-flight uploads, and
-            remaining capacity.
+            Global PostgreSQL ledger tracking committed bytes, reserved in-flight uploads, and file
+            count across all users.
           </CardDescription>
           <CardAction>
             <Badge variant="outline" className="font-mono tabular-nums">
@@ -253,7 +271,7 @@ curl -sS -X POST "${apiBase}/v1/uploads/\${UPLOAD_ID}/complete" \\
             <div
               className="flex h-3.5 w-full overflow-hidden rounded-full bg-muted"
               role="progressbar"
-              aria-label="Storage quota utilization"
+              aria-label="System storage quota utilization"
             >
               <div
                 className="h-full bg-primary transition-all duration-300"
@@ -268,7 +286,7 @@ curl -sS -X POST "${apiBase}/v1/uploads/\${UPLOAD_ID}/complete" \\
             </div>
           )}
 
-          <div className="grid gap-3 sm:grid-cols-4 text-xs">
+          <div className="grid gap-3 text-xs sm:grid-cols-4">
             <div className="flex items-center gap-2 rounded-lg border p-3">
               <span className="size-2.5 shrink-0 rounded-full bg-primary" />
               <div className="min-w-0">
@@ -290,12 +308,14 @@ curl -sS -X POST "${apiBase}/v1/uploads/\${UPLOAD_ID}/complete" \\
             </div>
 
             <div className="flex items-center gap-2 rounded-lg border p-3">
-              <span className="size-2.5 shrink-0 rounded-full bg-destructive" />
+              <span className="size-2.5 shrink-0 rounded-full bg-sky-500" />
               <div className="min-w-0">
-                <p className="text-muted-foreground">Deleting</p>
+                <p className="text-muted-foreground">Ledger File Count</p>
                 <p className="font-semibold tabular-nums">
-                  {quota?.deleting_file_count ?? 0} file
-                  {(quota?.deleting_file_count ?? 0) === 1 ? '' : 's'} queued
+                  {(quota?.file_count ?? 0).toLocaleString()} committed
+                  {(quota?.reserved_file_count ?? 0) > 0
+                    ? ` · ${quota?.reserved_file_count} pending`
+                    : ''}
                 </p>
               </div>
             </div>
@@ -323,7 +343,8 @@ curl -sS -X POST "${apiBase}/v1/uploads/\${UPLOAD_ID}/complete" \\
             </CardTitle>
             <CardDescription>
               Small objects (&le; {formatBytes(cache?.max_object_bytes ?? 4 * 1024 * 1024)}) are
-              served from RAM/disk cache; larger files redirect directly to B2.
+              served through the hybrid RAM/disk cache listener; larger files redirect directly to
+              object storage.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -334,7 +355,7 @@ curl -sS -X POST "${apiBase}/v1/uploads/\${UPLOAD_ID}/complete" \\
                   {totalLookups > 0 ? `${hitRatePct.toFixed(1)}%` : '—'}
                 </p>
               </div>
-              <div className="text-right text-xs text-muted-foreground tabular-nums space-y-0.5">
+              <div className="space-y-0.5 text-right text-xs text-muted-foreground tabular-nums">
                 <p>{(cache?.hits ?? 0).toLocaleString()} hits</p>
                 <p>{(cache?.misses ?? 0).toLocaleString()} misses</p>
               </div>
@@ -350,7 +371,7 @@ curl -sS -X POST "${apiBase}/v1/uploads/\${UPLOAD_ID}/complete" \\
                 </p>
               </div>
               <div className="rounded-lg border p-3">
-                <p className="text-muted-foreground">Cache Threshold</p>
+                <p className="text-muted-foreground">Max Cached Object</p>
                 <p className="mt-0.5 font-semibold tabular-nums">
                   {formatBytes(cache?.max_object_bytes ?? 0)}
                 </p>
@@ -363,11 +384,11 @@ curl -sS -X POST "${apiBase}/v1/uploads/\${UPLOAD_ID}/complete" \\
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <Activity className="size-4 text-muted-foreground" />
-              Background Job Queue
+              Worker Jobs Summary
             </CardTitle>
             <CardDescription>
               PostgreSQL <code className="font-mono">SKIP LOCKED</code> worker queue for hard
-              deletes, staging cleanup, and TTL expiry.
+              deletes, staging cleanup, and TTL expiration.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -406,15 +427,15 @@ curl -sS -X POST "${apiBase}/v1/uploads/\${UPLOAD_ID}/complete" \\
         </Card>
       </div>
 
-      {/* Quick-Start curl Snippet */}
+      {/* VFS Quick-Start curl Snippet */}
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
             <Terminal className="size-4 text-muted-foreground" />
-            Quick-Start Upload Snippet
+            VFS API Quickstart
           </CardTitle>
           <CardDescription>
-            Standard 3-step Presigned PUT workflow using a scoped API key.
+            List, upload, presign, and download using a user-owned Bearer API key.
           </CardDescription>
           <CardAction>
             <CopyButton value={curlSnippet} variant="outline" size="sm" label="Copy snippet" />

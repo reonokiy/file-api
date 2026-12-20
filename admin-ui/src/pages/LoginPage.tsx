@@ -19,7 +19,7 @@ const OIDC_ERROR_MESSAGES: Record<string, { title: string; description: string }
   access_denied: {
     title: 'Access denied',
     description:
-      'Your identity was verified, but this account is not authorized to access this admin console.',
+      'Your identity was verified, but this account is inactive or not permitted to sign in.',
   },
   invalid_state: {
     title: 'Sign-in session expired',
@@ -107,7 +107,7 @@ export function LoginPage() {
           <div>
             <h1 className="text-xl font-semibold tracking-tight">File API</h1>
             <p className="text-sm text-muted-foreground">
-              Object storage control plane &amp; admin console
+              Virtual filesystem gateway &amp; admin console
             </p>
           </div>
         </div>
@@ -147,9 +147,8 @@ export function LoginPage() {
                   <Info className="size-4" />
                   <AlertTitle>OIDC is not configured</AlertTitle>
                   <AlertDescription>
-                    Set <code className="font-mono text-xs">OIDC_ISSUER_URL</code>,{' '}
-                    <code className="font-mono text-xs">OIDC_CLIENT_ID</code>, and{' '}
-                    <code className="font-mono text-xs">OIDC_ADMIN_EMAILS</code> on the server to
+                    Set <code className="font-mono text-xs">OIDC_ISSUER_URL</code> and{' '}
+                    <code className="font-mono text-xs">OIDC_CLIENT_ID</code> on the server to
                     enable sign-in.
                   </AlertDescription>
                 </Alert>

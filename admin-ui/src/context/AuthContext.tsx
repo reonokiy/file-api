@@ -1,11 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { ApiError, setCsrfToken, setUnauthorizedHandler } from '@/api/client';
-import { adminLogout, adminMe } from '@/api/endpoints';
-import type { AdminMeResponse } from '@/api/types';
+import { authLogout, authMe } from '@/api/endpoints';
+import type { AuthMeResponse } from '@/api/types';
 
 interface AuthContextValue {
-  session: AdminMeResponse | null;
+  session: AuthMeResponse | null;
+  isAdmin: boolean;
   loading: boolean;
   logout: () => Promise<void>;
   refreshSession: () => Promise<void>;
@@ -15,7 +16,7 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
-  const [session, setSession] = useState<AdminMeResponse | null>(null);
+  const [session, setSession] = useState<AuthMeResponse | null>(null);
   const [loading, setLoading] = useState(true);
 
   const clearSession = useCallback(() => {
@@ -26,7 +27,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const refreshSession = useCallback(async () => {
     try {
-      const me = await adminMe();
+      const me = await authMe();
       setCsrfToken(me.csrf_token);
       setSession(me);
     } catch (err) {
@@ -48,9 +49,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [clearSession, refreshSession]);
 
   const logout = useCallback(async () => {
-    let endSessionUrl: string | undefined;
+    let endSessionUrl: string | null | undefined;
     try {
-      const res = await adminLogout();
+      const res = await authLogout();
       endSessionUrl = res?.end_session_url;
     } finally {
       clearSession();
@@ -60,8 +61,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [clearSession]);
 
+  const isAdmin = session?.role === 'admin';
+
   return (
-    <AuthContext.Provider value={{ session, loading, logout, refreshSession }}>
+    <AuthContext.Provider value={{ session, isAdmin, loading, logout, refreshSession }}>
       {children}
     </AuthContext.Provider>
   );
