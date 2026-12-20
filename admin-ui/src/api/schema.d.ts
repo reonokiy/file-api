@@ -288,7 +288,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Download file bytes via same-origin control plane (forces `attachment` + sandbox CSP). */
+        /**
+         * Download file bytes via same-origin control plane (forces `attachment` + sandbox CSP).
+         *     Authentication is optional for `/public/...` files on both listeners and for `/internal/...`
+         *     files on the internal listener.
+         */
         get: operations["fsGetContent"];
         /**
          * 1-step small file upload (`<= PROXY_UPLOAD_MAX_BYTES`) with inline SHA-256 verification.
@@ -298,7 +302,11 @@ export interface paths {
         post?: never;
         delete?: never;
         options?: never;
-        /** Retrieve headers for file content without body. */
+        /**
+         * Retrieve headers for file content without body.
+         *     Authentication is optional for `/public/...` files on both listeners and for `/internal/...`
+         *     files on the internal listener.
+         */
         head: operations["fsHeadContent"];
         patch?: never;
         trace?: never;
@@ -312,7 +320,11 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Generate a signed download URL (routed to isolated cache listener `:8081` or direct presigned GET). */
+        /**
+         * Generate a signed download URL (routed to isolated cache listener `:8081` or direct presigned GET).
+         *     Authentication is optional for `/public/...` files on both listeners and for `/internal/...`
+         *     files on the internal listener.
+         */
         post: operations["fsCreateDownloadUrl"];
         delete?: never;
         options?: never;
@@ -327,7 +339,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List entries in a VFS directory, hiding unreadable siblings while preserving navigable branches. */
+        /**
+         * List entries in a VFS directory, hiding unreadable siblings while preserving navigable branches.
+         *     Authentication is optional on the internal listener (`/` reveals only `/internal`, and `/internal`
+         *     subtrees are browsable anonymously); the external listener requires authentication.
+         */
         get: operations["fsList"];
         put?: never;
         post?: never;
@@ -378,7 +394,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Inspect metadata and strong ETag for a VFS file or directory node. */
+        /**
+         * Inspect metadata and strong ETag for a VFS file or directory node.
+         *     Authentication is optional for `/public/...` files on both listeners and for `/internal`
+         *     dirs/files on the internal listener (anonymous responses redact owner/metadata).
+         */
         get: operations["fsStat"];
         put?: never;
         post?: never;
@@ -557,6 +577,9 @@ export interface components {
             file_count: number;
             handle: string;
             home_path: string;
+            internal_api_base_url?: string | null;
+            network_zone: components["schemas"]["NetworkZone"];
+            public_api_base_url: string;
             /** Format: int64 */
             quota_bytes: number;
             /** Format: int64 */
@@ -732,6 +755,11 @@ export interface components {
             overwrite?: boolean;
             to_path: string;
         };
+        /**
+         * @description Network listener zone on which a request was received.
+         * @enum {string}
+         */
+        NetworkZone: "external" | "internal";
         /**
          * @description Prefixed virtual filesystem node identifier (`node_<uuidv7>`).
          * @example node_01950f4c-8d2a-7c3b-9e1f-2a3b4c5d6e7f

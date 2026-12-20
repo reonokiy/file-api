@@ -22,7 +22,7 @@ import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { Separator } from '@/components/ui/separator';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
-import { RoleBadge } from '@/components/StatusBadges';
+import { RoleBadge, NetworkZoneBadge } from '@/components/StatusBadges';
 
 interface NavItem {
   to: string;
@@ -186,6 +186,7 @@ const ROUTE_TITLES: Record<string, { title: string; subtitle: string }> = {
 
 export function Layout({ children }: { children: ReactNode }) {
   const [mobileOpen, setMobileOpen] = useState(false);
+  const { session } = useAuth();
   const location = useLocation();
   const meta = ROUTE_TITLES[location.pathname] ?? ROUTE_TITLES['/files'];
 
@@ -218,6 +219,7 @@ export function Layout({ children }: { children: ReactNode }) {
             <h1 className="truncate text-base font-semibold tracking-tight">{meta.title}</h1>
             <p className="hidden truncate text-xs text-muted-foreground sm:block">{meta.subtitle}</p>
           </div>
+          {session && <NetworkZoneBadge zone={session.network_zone} />}
         </header>
 
         <main className="mx-auto w-full max-w-7xl flex-1 p-4 md:p-6">{children}</main>

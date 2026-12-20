@@ -30,6 +30,7 @@ export type ContentDisposition = Schemas['ContentDisposition'];
 export type DeletionReason = Schemas['DeletionReason'];
 export type DeliveryMode = Schemas['DeliveryMode'];
 export type JobStatus = Schemas['JobStatus'];
+export type NetworkZone = Schemas['NetworkZone'];
 export type NodeKind = Schemas['NodeKind'];
 export type NodeStatus = Schemas['NodeStatus'];
 export type Permission = Schemas['Permission'];

@@ -197,6 +197,26 @@ export function NodeDetailSheet({ node, onClose }: NodeDetailSheetProps) {
       ? `${session.handle} (you)`
       : node.owner_user_id;
 
+  const publicApiBase = session?.public_api_base_url?.replace(/\/+$/, '');
+  const internalApiBase = session?.internal_api_base_url?.replace(/\/+$/, '');
+  const directApiLink = !isFile
+    ? null
+    : node.path.startsWith('/public/') && publicApiBase
+      ? {
+          label: 'Direct Public API URL',
+          badge: 'anonymous file read',
+          description: 'Accessible anonymously on both listeners via unified /v1/fs/content.',
+          url: `${publicApiBase}/v1/fs/content?path=${encodeURIComponent(node.path)}`,
+        }
+      : node.path.startsWith('/internal/') && internalApiBase
+        ? {
+            label: 'Direct Internal API URL',
+            badge: 'intranet anonymous',
+            description: 'Accessible anonymously on the internal listener via unified /v1/fs/content.',
+            url: `${internalApiBase}/v1/fs/content?path=${encodeURIComponent(node.path)}`,
+          }
+        : null;
+
   return (
     <Sheet open={Boolean(node)} onOpenChange={(open) => !open && onClose()}>
       <SheetContent side="right" className="w-full overflow-y-auto sm:max-w-xl">
@@ -253,6 +273,34 @@ export function NodeDetailSheet({ node, onClose }: NodeDetailSheetProps) {
                   )}
                   Copy Download URL
                 </Button>
+              </div>
+            )}
+
+            {directApiLink && (
+              <div className="space-y-2 rounded-lg border bg-muted/25 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-medium text-foreground">
+                      {directApiLink.label}
+                    </span>
+                    <Badge
+                      variant={node.path.startsWith('/internal/') ? 'info' : 'outline'}
+                      className="text-[10px]"
+                    >
+                      {directApiLink.badge}
+                    </Badge>
+                  </div>
+                  <CopyButton
+                    value={directApiLink.url}
+                    variant="outline"
+                    size="sm"
+                    label="Copy URL"
+                  />
+                </div>
+                <div className="rounded border bg-background px-2.5 py-2 font-mono text-[11px] break-all text-foreground">
+                  {directApiLink.url}
+                </div>
+                <p className="text-[11px] text-muted-foreground">{directApiLink.description}</p>
               </div>
             )}
 

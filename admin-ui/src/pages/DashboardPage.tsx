@@ -12,6 +12,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { getAdminUsage, getHealthReady, listJobs } from '@/api/endpoints';
+import { useAuth } from '@/context/AuthContext';
 import { formatBytes, formatDateTime, formatPercent } from '@/lib/format';
 import { Button } from '@/components/ui/button';
 import {
@@ -26,10 +27,12 @@ import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/progress';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ProblemBanner } from '@/components/ProblemBanner';
-import { HealthBadge } from '@/components/StatusBadges';
+import { HealthBadge, NetworkZoneBadge } from '@/components/StatusBadges';
 import { CopyButton } from '@/components/CopyButton';
 
 export function DashboardPage() {
+  const { session } = useAuth();
+
   const usageQuery = useQuery({
     queryKey: ['admin-usage'],
     queryFn: getAdminUsage,
@@ -53,9 +56,24 @@ export function DashboardPage() {
     return (configured || window.location.origin).replace(/\/+$/, '');
   }, []);
 
-  const curlSnippet = useMemo(
-    () =>
-      `# 1. List your home directory (/me expands to /users/{handle})
+  const publicApiBase = useMemo(
+    () => (session?.public_api_base_url || apiBase).replace(/\/+$/, ''),
+    [session?.public_api_base_url, apiBase],
+  );
+
+  const internalApiBase = useMemo(
+    () => session?.internal_api_base_url?.replace(/\/+$/, '') || null,
+    [session?.internal_api_base_url],
+  );
+
+  const curlSnippet = useMemo(() => {
+    const internalStep = internalApiBase
+      ? `# 6. Anonymous intranet directory list (internal listener only)
+curl -sS "${internalApiBase}/v1/fs/list?path=/internal"`
+      : `# 6. Anonymous intranet directory list (internal listener not configured)
+# Set INTERNAL_API_ADDR / INTERNAL_API_BASE_URL to enable GET <internal_api_base_url>/v1/fs/list?path=/internal`;
+
+    return `# 1. List your home directory (/me expands to /users/{handle})
 curl -sS "${apiBase}/v1/fs/list?path=/me" \\
   -H "Authorization: Bearer fapi_live_YOUR_API_KEY"
 
@@ -81,9 +99,13 @@ curl -sS -X POST "${apiBase}/v1/fs/uploads/\${UPLOAD_ID}/complete" \\
 curl -sS -X POST "${apiBase}/v1/fs/download-url" \\
   -H "Authorization: Bearer fapi_live_YOUR_API_KEY" \\
   -H "Content-Type: application/json" \\
-  -d '{"path":"/me/report.pdf","disposition":"attachment"}'`,
-    [apiBase],
-  );
+  -d '{"path":"/me/report.pdf","disposition":"attachment"}'
+
+# 5. Anonymous public file read (single-file only; no listing on external listener)
+curl -sS "${publicApiBase}/v1/fs/content?path=/public/hello.txt"
+
+${internalStep}`;
+  }, [apiBase, publicApiBase, internalApiBase]);
 
   const jobCounts = useMemo(() => {
     const counts = { pending: 0, running: 0, done: 0, dead: 0 };
@@ -145,6 +167,7 @@ curl -sS -X POST "${apiBase}/v1/fs/download-url" \\
               bucket: {usage.storage_bucket}
             </Badge>
           )}
+          {session && <NetworkZoneBadge zone={session.network_zone} />}
         </div>
 
         <Button
@@ -435,7 +458,8 @@ curl -sS -X POST "${apiBase}/v1/fs/download-url" \\
             VFS API Quickstart
           </CardTitle>
           <CardDescription>
-            List, upload, presign, and download using a user-owned Bearer API key.
+            Authenticated VFS operations plus anonymous <code className="font-mono">/public</code>{' '}
+            file reads and <code className="font-mono">/internal</code> intranet directory listing.
           </CardDescription>
           <CardAction>
             <CopyButton value={curlSnippet} variant="outline" size="sm" label="Copy snippet" />

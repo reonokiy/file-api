@@ -14,8 +14,10 @@ import {
   Home,
   Loader2,
   Move,
+  Network,
   RefreshCw,
   Trash2,
+  Users,
 } from 'lucide-react';
 import { createDownloadUrl, deleteFs, listFs, mkdirFs, moveFs } from '@/api/endpoints';
 import { toProblemDetails } from '@/api/client';
@@ -32,6 +34,7 @@ import {
 } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -255,6 +258,9 @@ export function FilesPage() {
     normalizedPath === homePath ||
     normalizedPath.startsWith(`${homePath}/`);
   const isSharedActive = normalizedPath === '/shared' || normalizedPath.startsWith('/shared/');
+  const isPublicActive = normalizedPath === '/public' || normalizedPath.startsWith('/public/');
+  const isInternalActive =
+    normalizedPath === '/internal' || normalizedPath.startsWith('/internal/');
   const isRootActive = normalizedPath === '/';
 
   return (
@@ -277,8 +283,26 @@ export function FilesPage() {
             size="sm"
             onClick={() => navigateTo('/shared')}
           >
-            <Globe className="size-3.5" />
+            <Users className="size-3.5" />
             Shared
+          </Button>
+          <Button
+            type="button"
+            variant={isPublicActive ? 'default' : 'outline'}
+            size="sm"
+            onClick={() => navigateTo('/public')}
+          >
+            <Globe className="size-3.5" />
+            Public
+          </Button>
+          <Button
+            type="button"
+            variant={isInternalActive ? 'default' : 'outline'}
+            size="sm"
+            onClick={() => navigateTo('/internal')}
+          >
+            <Network className="size-3.5" />
+            Internal
           </Button>
           <Button
             type="button"
@@ -355,9 +379,35 @@ export function FilesPage() {
             <PermissionBadge permission={effectivePermission} />
           </div>
         </div>
-        <p className="mt-1.5 font-mono text-[11px] text-muted-foreground">
-          Normalized path: <span className="text-foreground">{normalizedPath}</span>
-        </p>
+        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
+          <p className="font-mono text-[11px] text-muted-foreground">
+            Normalized path: <span className="text-foreground">{normalizedPath}</span>
+          </p>
+          {isPublicActive && (
+            <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+              <Badge variant="outline" className="text-[11px]">
+                <Globe className="size-3" />
+                Anonymous file read
+              </Badge>
+              <span>
+                Single-file anonymous access via unified{' '}
+                <code className="font-mono">/v1/fs/*</code> (listing requires auth).
+              </span>
+            </div>
+          )}
+          {isInternalActive && (
+            <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+              <Badge variant="info" className="text-[11px]">
+                <Network className="size-3" />
+                Intranet anonymous
+              </Badge>
+              <span>
+                Anonymous browse &amp; download via unified{' '}
+                <code className="font-mono">/v1/fs/*</code> on the internal port only.
+              </span>
+            </div>
+          )}
+        </div>
       </Card>
 
       {listQuery.error != null && <ProblemBanner error={listQuery.error} />}

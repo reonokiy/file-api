@@ -223,30 +223,58 @@ export function PermissionsPage() {
             Custom database rules override these defaults using longest-prefix matching.
           </CardDescription>
         </CardHeader>
-        <CardContent className="grid gap-3 text-xs sm:grid-cols-3">
-          <div className="space-y-1 rounded-lg border bg-muted/25 p-3">
+        <CardContent className="grid gap-3 text-xs sm:grid-cols-2">
+          <div className="space-y-1.5 rounded-lg border bg-muted/25 p-3">
             <div className="flex items-center gap-2">
               <RoleBadge role="admin" />
               <PermissionBadge permission="write" />
             </div>
             <p className="text-muted-foreground">
-              Full <code className="font-mono">write</code> access everywhere across the VFS (always
-              bypasses ACL denial).
+              Full <code className="font-mono">write</code> access across all 4 built-in roots (
+              <code className="font-mono">/users/{'{handle}'}</code>,{' '}
+              <code className="font-mono">/shared</code>,{' '}
+              <code className="font-mono">/public</code>, and{' '}
+              <code className="font-mono">/internal</code>); always bypasses ACL denial.
             </p>
           </div>
-          <div className="space-y-1 rounded-lg border bg-muted/25 p-3">
+          <div className="space-y-1.5 rounded-lg border bg-muted/25 p-3">
             <div className="flex items-center gap-2">
               <RoleBadge role="member" />
               <span className="font-medium text-foreground">Default paths</span>
             </div>
             <p className="text-muted-foreground">
               <code className="font-mono">write</code> on{' '}
-              <code className="font-mono">/users/{'{handle}'}</code>,{' '}
-              <code className="font-mono">read</code> on <code className="font-mono">/shared</code>,{' '}
+              <code className="font-mono">/users/{'{handle}'}</code>;{' '}
+              <code className="font-mono">read</code> on{' '}
+              <code className="font-mono">/shared</code>,{' '}
+              <code className="font-mono">/public</code>, and{' '}
+              <code className="font-mono">/internal</code>;{' '}
               <code className="font-mono">none</code> elsewhere.
             </p>
           </div>
-          <div className="space-y-1 rounded-lg border bg-muted/25 p-3">
+          <div className="space-y-1.5 rounded-lg border bg-muted/25 p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant="outline" className="text-[11px]">
+                Anonymous
+              </Badge>
+              <span className="font-medium text-foreground">Unified /v1/fs/* zone rules</span>
+            </div>
+            <ul className="space-y-1 text-muted-foreground">
+              <li>
+                <span className="font-medium text-foreground">External</span> (
+                <code className="font-mono">:8080</code>):{' '}
+                <code className="font-mono">/public</code> single-file read only, no listing,{' '}
+                <code className="font-mono">/internal</code> blocked.
+              </li>
+              <li>
+                <span className="font-medium text-foreground">Internal</span> (
+                <code className="font-mono">:8082</code>):{' '}
+                <code className="font-mono">/public</code> single-file read +{' '}
+                <code className="font-mono">/internal</code> browse &amp; download.
+              </li>
+            </ul>
+          </div>
+          <div className="space-y-1.5 rounded-lg border bg-muted/25 p-3">
             <p className="font-medium text-foreground">Evaluation order</p>
             <p className="text-muted-foreground">
               Longest matching path prefix wins. At equal prefix length, explicit{' '}

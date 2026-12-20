@@ -3,8 +3,10 @@ import {
   Eye,
   File,
   Folder,
+  Globe,
   HardDrive,
   Lock,
+  Network,
   PencilLine,
   ShieldAlert,
   ShieldCheck,
@@ -15,6 +17,7 @@ import type {
   AuditOutcome,
   DeliveryMode,
   JobStatus,
+  NetworkZone,
   NodeKind,
   NodeStatus,
   Permission,
@@ -129,6 +132,20 @@ export function ChecksumBadge({ verified }: { verified: boolean }) {
 
 export function RoleBadge({ role }: { role: Role }) {
   return <Badge variant={role === 'admin' ? 'default' : 'secondary'}>{role}</Badge>;
+}
+
+export function NetworkZoneBadge({ zone }: { zone: NetworkZone }) {
+  return zone === 'internal' ? (
+    <Badge variant="info" title="Served via internal listener zone">
+      <Network className="size-3" />
+      Internal
+    </Badge>
+  ) : (
+    <Badge variant="outline" title="Served via external listener zone">
+      <Globe className="size-3" />
+      External
+    </Badge>
+  );
 }
 
 export function SystemLockBadge() {
