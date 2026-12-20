@@ -1,0 +1,182 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: fileapi
+      POSTGRES_PASSWORD: fileapi_dev_password
+      POSTGRES_DB: fileapi
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fileapi -d fileapi"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # RustFS replaces archived MinIO community edition (:9000 S3 API, :9001 Console).
+  # Note: RustFS runs as UID 10001; named volumes are initialized appropriately.
+  s3:
+    image: rustfs/rustfs:latest
+    environment:
+      RUSTFS_ACCESS_KEY: rustfsadmin
+      RUSTFS_SECRET_KEY: rustfsadmin
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_CONSOLE_ENABLE: "true"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - s3_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:9000/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  s3-init:
+    image: amazon/aws-cli:latest
+    depends_on:
+      s3:
+        condition: service_started
+    environment:
+      AWS_ACCESS_KEY_ID: rustfsadmin
+      AWS_SECRET_ACCESS_KEY: rustfsadmin
+      AWS_DEFAULT_REGION: us-west-004
+      AWS_EC2_METADATA_DISABLED: "true"
+      S3_ENDPOINT: http://s3:9000
+      S3_BUCKET: file-api-dev
+      CORS_ORIGIN: http://localhost:5173
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        echo "Waiting for S3 endpoint $${S3_ENDPOINT}..."
+        until aws --endpoint-url "$${S3_ENDPOINT}" s3api list-buckets >/dev/null 2>&1; do
+          sleep 2
+        done
+
+        if ! aws --endpoint-url "$${S3_ENDPOINT}" s3api head-bucket --bucket "$${S3_BUCKET}" >/dev/null 2>&1; then
+          aws --endpoint-url "$${S3_ENDPOINT}" s3api create-bucket --bucket "$${S3_BUCKET}"
+        fi
+
+        aws --endpoint-url "$${S3_ENDPOINT}" s3api put-bucket-versioning \
+          --bucket "$${S3_BUCKET}" \
+          --versioning-configuration Status=Enabled
+
+        cat > /tmp/cors.json <<EOF
+        {
+          "CORSRules": [
+            {
+              "AllowedOrigins": ["$${CORS_ORIGIN}"],
+              "AllowedMethods": ["GET", "HEAD", "PUT"],
+              "AllowedHeaders": [
+                "Content-Type",
+                "Cache-Control",
+                "Content-Disposition",
+                "If-Match",
+                "If-None-Match",
+                "Range"
+              ],
+              "ExposeHeaders": ["ETag"],
+              "MaxAgeSeconds": 3600
+            }
+          ]
+        }
+        EOF
+        aws --endpoint-url "$${S3_ENDPOINT}" s3api put-bucket-cors \
+          --bucket "$${S3_BUCKET}" \
+          --cors-configuration file:///tmp/cors.json
+
+        # B2-compatible Lifecycle XML:
+        # Expiration Days and ExpiredObjectDeleteMarker MUST be separate Rules.
+        cat > /tmp/lifecycle.json <<'EOF'
+        {
+          "Rules": [
+            {
+              "ID": "staging-expire-objects",
+              "Status": "Enabled",
+              "Filter": { "Prefix": "staging/" },
+              "Expiration": { "Days": 1 }
+            },
+            {
+              "ID": "staging-expire-delete-markers",
+              "Status": "Enabled",
+              "Filter": { "Prefix": "staging/" },
+              "Expiration": { "ExpiredObjectDeleteMarker": true }
+            },
+            {
+              "ID": "cleanup-noncurrent-and-mpu",
+              "Status": "Enabled",
+              "Filter": { "Prefix": "" },
+              "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 2 },
+              "NoncurrentVersionExpiration": { "NoncurrentDays": 1 }
+            }
+          ]
+        }
+        EOF
+        aws --endpoint-url "$${S3_ENDPOINT}" s3api put-bucket-lifecycle-configuration \
+          --bucket "$${S3_BUCKET}" \
+          --lifecycle-configuration file:///tmp/lifecycle.json
+
+        echo "Initialized bucket $${S3_BUCKET} successfully."
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      s3-init:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgres://fileapi:fileapi_dev_password@postgres:5432/fileapi
+      API_ADDR: 0.0.0.0:8080
+      DOWNLOAD_ADDR: 0.0.0.0:8081
+      PUBLIC_API_BASE_URL: http://localhost:8080
+      PUBLIC_DOWNLOAD_BASE_URL: http://localhost:8081
+      API_KEY_PEPPER: dev-only-api-key-pepper-change-me-32bytes
+      DOWNLOAD_SIGNING_SECRET: dev-only-download-signing-secret-change-me
+      COOKIE_SECURE: "false"
+      CORS_ALLOWED_ORIGINS: http://localhost:5173
+      S3_INTERNAL_ENDPOINT: http://s3:9000
+      S3_PUBLIC_ENDPOINT: http://localhost:9000
+      S3_REGION: us-west-004
+      S3_ACCESS_KEY_ID: rustfsadmin
+      S3_SECRET_ACCESS_KEY: rustfsadmin
+      S3_FORCE_PATH_STYLE: "true"
+      S3_BUCKET_PRIVATE: file-api-dev
+      S3_BUCKET_PUBLIC: file-api-dev
+      CACHE_DIR: /var/lib/file-api/cache
+      CACHE_DIRECT_IO: "false"
+      CACHE_MAX_OBJECT_BYTES: "4194304"
+      RUST_LOG: info,file_api=debug,tower_http=info
+    ports:
+      - "8080:8080"
+      - "8081:8081"
+    volumes:
+      - cache_data:/var/lib/file-api/cache
+
+  admin:
+    image: node:22-bookworm-slim
+    working_dir: /app
+    command: sh -c "corepack enable && pnpm install && pnpm dev --host 0.0.0.0 --port 5173"
+    environment:
+      VITE_API_BASE_URL: http://localhost:8080
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./admin-ui:/app
+      - admin_node_modules:/app/node_modules
+    depends_on:
+      - api
+
+volumes:
+  pg_data:
+  s3_data:
+  cache_data:
+  admin_node_modules:

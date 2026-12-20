@@ -1,0 +1,33 @@
+[package]
+name = "server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+embed-ui = ["dep:rust-embed"]
+
+[dependencies]
+anyhow.workspace = true
+api.workspace = true
+api-types.workspace = true
+axum.workspace = true
+cache.workspace = true
+clap.workspace = true
+dotenvy.workspace = true
+file-api-core.workspace = true
+mime_guess.workspace = true
+prometheus-client.workspace = true
+rust-embed = { workspace = true, optional = true }
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+sqlx.workspace = true
+storage.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+utoipa.workspace = true
+worker.workspace = true

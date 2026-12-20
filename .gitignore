@@ -1,0 +1,21 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Node / Admin UI
+admin-ui/node_modules
+admin-ui/dist
+admin-ui/.vite
+
+# Local runtime state
+cache_data/
+*.log
+.DS_Store
+
+# Temp files
+spec/dist/*.tmp
