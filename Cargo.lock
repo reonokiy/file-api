@@ -359,10 +359,16 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 name = "cache"
 version = "0.1.0"
 dependencies = [
+ "api-types",
  "async-trait",
  "bytes",
  "foyer",
  "futures",
+ "hex",
+ "hmac",
+ "sha2",
+ "subtle",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",
@@ -828,6 +834,7 @@ dependencies = [
  "storage",
  "subtle",
  "thiserror",
+ "tokio",
  "tracing",
  "urlencoding",
  "uuid",
@@ -3181,9 +3188,13 @@ dependencies = [
  "async-trait",
  "bytes",
  "chrono",
+ "futures",
+ "hex",
  "opendal",
  "prometheus-client",
+ "sha2",
  "thiserror",
+ "tokio",
  "tracing",
 ]
 
@@ -3250,6 +3261,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.4.4",
+ "once_cell",
+ "rustix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

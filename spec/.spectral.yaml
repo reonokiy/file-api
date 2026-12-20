@@ -1,0 +1,61 @@
+extends: ["spectral:oas"]
+
+rules:
+  operation-operationId: error
+  operation-operationId-unique: error
+  operation-tags: error
+  operation-description: warn
+  info-description: error
+  openapi-tags: error
+  oas3-unused-component: warn
+
+  require-problem-details-schema:
+    description: Spec must define the RFC 9457 ProblemDetails component schema.
+    message: "Missing components.schemas.ProblemDetails"
+    given: "$.components.schemas"
+    severity: error
+    then:
+      field: ProblemDetails
+      function: truthy
+
+  require-security-schemes:
+    description: Spec must declare apiKeyAuth and adminSession security schemes.
+    message: "Missing required security scheme ({{property}})"
+    given: "$.components.securitySchemes"
+    severity: error
+    then:
+      - field: apiKeyAuth
+        function: truthy
+      - field: adminSession
+        function: truthy
+
+  require-x-audience:
+    description: Every operation must declare x-audience (public or internal).
+    message: "Operation is missing x-audience extension"
+    given: "$.paths.*[get,post,put,patch,delete,head]"
+    severity: error
+    then:
+      field: x-audience
+      function: enumeration
+      functionOptions:
+        values:
+          - public
+          - internal
+
+  error-responses-use-problem-json:
+    description: 4xx/5xx responses must use application/problem+json.
+    message: "Error response should use application/problem+json media type"
+    given: "$.paths.*.*.responses[?(@property.match(/^[45]\\d\\d$/))].content"
+    severity: warn
+    then:
+      field: "application/problem+json"
+      function: truthy
+
+  no-internal-health-in-public-spec:
+    description: Internal liveness/readiness probes must stay outside the public OpenAPI spec.
+    message: "Health probe path {{property}} must not appear in public OpenAPI spec"
+    given: "$.paths"
+    severity: error
+    then:
+      field: "/health/live"
+      function: falsy

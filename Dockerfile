@@ -3,7 +3,7 @@
 FROM node:22-bookworm-slim AS ui-builder
 WORKDIR /src/admin-ui
 RUN corepack enable
-COPY admin-ui/package.json admin-ui/pnpm-lock.yaml* ./
+COPY admin-ui/package.json admin-ui/pnpm-lock.yaml* admin-ui/pnpm-workspace.yaml* ./
 RUN pnpm install --frozen-lockfile || pnpm install
 COPY admin-ui/ ./
 RUN pnpm build

@@ -1,0 +1,164 @@
+//! Shared application state and HTTP header/cookie constants.
+
+use cache::SmallFileCache;
+use file_api_core::{
+    AdminDashboardService, ApiKeyService, AppConfig, AuditService, AuthService, BucketService,
+    DownloadUrlSigner, FileService, IdempotencyService, QuotaService, UploadService,
+};
+use prometheus_client::registry::Registry;
+use sqlx::PgPool;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use storage::ObjectStorage;
+use tokio::sync::RwLock;
+
+/// Session cookie name for human Admin Console authentication.
+pub const SESSION_COOKIE_NAME: &str = "file_api_session";
+/// CSRF header required on mutating cookie-authenticated requests.
+pub const CSRF_HEADER_NAME: &str = "x-csrf-token";
+/// Client-supplied idempotency key header.
+pub const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
+/// Correlation request ID header propagated on every response.
+pub const REQUEST_ID_HEADER: &str = "x-request-id";
+/// Default body size limit for JSON control-plane endpoints (`2 MiB`).
+pub const JSON_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+/// Extra framing headroom allowed on multipart `/v1/files/proxy` uploads (`1 MiB`).
+pub const PROXY_MULTIPART_OVERHEAD_BYTES: usize = 1024 * 1024;
+/// Cache duration for upstream storage readiness probes so `/health/ready` stays cheap.
+pub const READINESS_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Cached result of the most recent storage readiness check.
+#[derive(Debug, Clone)]
+pub struct CachedStorageHealth {
+    pub checked_at: Instant,
+    pub result: Result<(), String>,
+}
+
+/// Shared runtime dependencies injected into control-plane (`:8080`) and download (`:8081`) routers.
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<AppConfig>,
+    pub pool: PgPool,
+    pub storage: Arc<dyn ObjectStorage>,
+    pub cache: Arc<dyn SmallFileCache>,
+    pub auth: AuthService,
+    pub api_keys: ApiKeyService,
+    pub buckets: BucketService,
+    pub uploads: UploadService,
+    pub files: FileService,
+    pub quota: QuotaService,
+    pub idempotency: IdempotencyService,
+    pub audit: AuditService,
+    pub admin: AdminDashboardService,
+    pub signer: DownloadUrlSigner,
+    pub metrics: Option<Arc<Registry>>,
+    storage_health_cache: Arc<RwLock<Option<CachedStorageHealth>>>,
+}
+
+impl std::fmt::Debug for AppState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppState")
+            .field("api_addr", &self.config.api_addr)
+            .field("download_addr", &self.config.download_addr)
+            .field("has_metrics", &self.metrics.is_some())
+            .finish()
+    }
+}
+
+impl AppState {
+    /// Builds [`AppState`] and wires every `file-api-core` service from `config`, `pool`,
+    /// `storage`, `cache`, and an optional Prometheus [`Registry`].
+    #[must_use]
+    pub fn new(
+        config: AppConfig,
+        pool: PgPool,
+        storage: Arc<dyn ObjectStorage>,
+        cache: Arc<dyn SmallFileCache>,
+        metrics: Option<Arc<Registry>>,
+    ) -> Self {
+        let config = Arc::new(config);
+        let signer = DownloadUrlSigner::new(config.download_signing_secret.as_bytes());
+        let auth = AuthService::new(
+            pool.clone(),
+            config.api_key_pepper.as_bytes(),
+            config.session_pepper.as_bytes(),
+            config.session_ttl(),
+        );
+        let api_keys = ApiKeyService::new(pool.clone(), config.api_key_pepper.as_bytes());
+        let buckets = BucketService::new(
+            pool.clone(),
+            config.s3_region.clone(),
+            config.s3_bucket_private.clone(),
+            config.s3_bucket_public.clone(),
+            config.upload_max_single_bytes,
+        );
+        let uploads = UploadService::new(
+            pool.clone(),
+            Arc::clone(&storage),
+            config.upload_max_single_bytes,
+            config.upload_presign_ttl(),
+            config.proxy_upload_enabled,
+            config.proxy_upload_max_bytes,
+        );
+        let files = FileService::new(
+            pool.clone(),
+            Arc::clone(&storage),
+            Arc::clone(&cache),
+            signer.clone(),
+            config.public_download_base_url.clone(),
+            config.download_url_ttl(),
+        );
+        let quota = QuotaService::new();
+        let idempotency = IdempotencyService::new(pool.clone());
+        let audit = AuditService::new(pool.clone());
+        let admin = AdminDashboardService::new(pool.clone(), Arc::clone(&cache));
+
+        Self {
+            config,
+            pool,
+            storage,
+            cache,
+            auth,
+            api_keys,
+            buckets,
+            uploads,
+            files,
+            quota,
+            idempotency,
+            audit,
+            admin,
+            signer,
+            metrics,
+            storage_health_cache: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// Returns cached storage health status (`5s` TTL) to avoid excessive B2 Class C HEAD probes.
+    pub async fn check_storage_health(&self) -> Result<(), String> {
+        {
+            let guard = self.storage_health_cache.read().await;
+            if let Some(entry) = guard.as_ref() {
+                if entry.checked_at.elapsed() < READINESS_CACHE_TTL {
+                    return entry.result.clone();
+                }
+            }
+        }
+
+        let bucket = &self.config.default_storage_bucket_ref;
+        let result = self
+            .storage
+            .health_check(bucket)
+            .await
+            .map_err(|err| err.to_string());
+
+        {
+            let mut guard = self.storage_health_cache.write().await;
+            *guard = Some(CachedStorageHealth {
+                checked_at: Instant::now(),
+                result: result.clone(),
+            });
+        }
+
+        result
+    }
+}
