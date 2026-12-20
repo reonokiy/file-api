@@ -22,6 +22,7 @@ sqlx.workspace = true
 storage.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 urlencoding.workspace = true
 uuid.workspace = true

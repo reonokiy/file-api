@@ -1,0 +1,408 @@
+//! Runtime configuration loaded from environment variables.
+
+use api_types::Visibility;
+use cache::CacheConfig;
+use std::env;
+use std::path::PathBuf;
+use std::time::Duration;
+use storage::StorageConfig;
+use thiserror::Error;
+
+/// Error returned when loading or validating [`AppConfig`].
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("missing required environment variable: {0}")]
+    MissingEnv(&'static str),
+
+    #[error("invalid value for environment variable {name}: {reason}")]
+    InvalidEnv { name: &'static str, reason: String },
+
+    #[error("invalid configuration: {0}")]
+    Invalid(String),
+}
+
+/// Complete application configuration matching `.env.example` and operational overrides.
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    // Database
+    pub database_url: String,
+
+    // HTTP Listeners
+    pub api_addr: String,
+    pub download_addr: String,
+    pub public_api_base_url: String,
+    pub public_download_base_url: String,
+
+    // Auth & Signing Secrets
+    pub api_key_pepper: String,
+    pub session_pepper: String,
+    pub download_signing_secret: String,
+    pub cookie_secure: bool,
+    pub cors_allowed_origins: Vec<String>,
+    pub session_ttl_secs: u64,
+
+    // Seed / Bootstrap defaults
+    pub admin_bootstrap_email: String,
+    pub admin_bootstrap_password: String,
+    pub seed_project_slug: String,
+    pub seed_project_name: String,
+    pub default_storage_bucket_ref: String,
+    pub seed_default_quota_bytes: i64,
+    pub seed_default_quota_max_file_bytes: i64,
+
+    // Object Storage (OpenDAL services::S3)
+    pub s3_internal_endpoint: String,
+    pub s3_public_endpoint: String,
+    pub s3_region: String,
+    pub s3_access_key_id: String,
+    pub s3_secret_access_key: String,
+    pub s3_force_path_style: bool,
+    pub s3_bucket_private: String,
+    pub s3_bucket_public: String,
+    pub s3_timeout_secs: u64,
+    pub s3_io_timeout_secs: u64,
+    pub s3_max_retries: u32,
+
+    // foyer Hybrid Cache
+    pub cache_dir: PathBuf,
+    pub cache_memory_bytes: usize,
+    pub cache_disk_bytes: usize,
+    pub cache_max_object_bytes: usize,
+    pub cache_file_size_bytes: usize,
+    pub cache_direct_io: bool,
+    pub cache_max_inflight_downloads: usize,
+
+    // Upload / Download Limits
+    pub upload_max_single_bytes: u64,
+    pub upload_presign_ttl_secs: u64,
+    pub download_url_ttl_secs: u64,
+    pub proxy_upload_enabled: bool,
+    pub proxy_upload_max_bytes: u64,
+
+    // Background Worker
+    pub worker_enabled: bool,
+    pub worker_concurrency: usize,
+    pub worker_poll_interval_ms: u64,
+}
+
+impl AppConfig {
+    /// Loads configuration from process environment variables.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        let database_url = required_env("DATABASE_URL")?;
+
+        let api_addr = env_or("API_ADDR", "0.0.0.0:8080");
+        let download_addr = env_or("DOWNLOAD_ADDR", "0.0.0.0:8081");
+        let public_api_base_url = trim_trailing_slash(env_any(
+            &["PUBLIC_API_BASE_URL", "PUBLIC_API_URL"],
+            "http://localhost:8080",
+        ));
+        let public_download_base_url = trim_trailing_slash(env_any(
+            &["PUBLIC_DOWNLOAD_BASE_URL", "PUBLIC_DOWNLOAD_URL"],
+            "http://localhost:8081",
+        ));
+
+        let api_key_pepper = env_or(
+            "API_KEY_PEPPER",
+            "dev-only-api-key-pepper-change-me-32bytes",
+        );
+        // Keep session HMAC domain-separated even when SESSION_PEPPER is omitted (as in .env.example).
+        let session_pepper = env_opt("SESSION_PEPPER")
+            .unwrap_or_else(|| crate::crypto::derive_session_pepper_hex(&api_key_pepper));
+        let download_signing_secret = env_or(
+            "DOWNLOAD_SIGNING_SECRET",
+            "dev-only-download-signing-secret-change-me",
+        );
+
+        let cookie_secure = parse_bool("COOKIE_SECURE", false)?;
+        let cors_allowed_origins = env_or("CORS_ALLOWED_ORIGINS", "http://localhost:5173")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        let session_ttl_secs = parse_num("SESSION_TTL_SECS", 24 * 60 * 60)?;
+
+        let admin_bootstrap_email = env_any(
+            &["ADMIN_BOOTSTRAP_EMAIL", "SEED_ADMIN_EMAIL"],
+            "admin@example.com",
+        );
+        let admin_bootstrap_password = env_any(
+            &["ADMIN_BOOTSTRAP_PASSWORD", "SEED_ADMIN_PASSWORD"],
+            "change-me-dev-password",
+        );
+        let seed_project_slug = env_or("SEED_PROJECT_SLUG", "default");
+        let seed_project_name = env_or("SEED_PROJECT_NAME", "Default Project");
+
+        let s3_internal_endpoint = env_any(
+            &["S3_INTERNAL_ENDPOINT", "STORAGE_INTERNAL_ENDPOINT"],
+            "http://localhost:9000",
+        );
+        let s3_public_endpoint = env_any(
+            &["S3_PUBLIC_ENDPOINT", "STORAGE_PUBLIC_ENDPOINT"],
+            &s3_internal_endpoint,
+        );
+        let s3_region = env_any(&["S3_REGION", "STORAGE_REGION"], "us-west-004");
+        let s3_access_key_id =
+            env_any(&["S3_ACCESS_KEY_ID", "STORAGE_ACCESS_KEY_ID"], "rustfsadmin");
+        let s3_secret_access_key = env_any(
+            &["S3_SECRET_ACCESS_KEY", "STORAGE_SECRET_ACCESS_KEY"],
+            "rustfsadmin",
+        );
+        let s3_force_path_style = parse_bool_any(
+            &["S3_FORCE_PATH_STYLE", "STORAGE_FORCE_PATH_STYLE"],
+            true,
+        )?;
+        let s3_bucket_private =
+            env_any(&["S3_BUCKET_PRIVATE", "DEFAULT_STORAGE_BUCKET_REF"], "file-api-dev");
+        let s3_bucket_public = env_or("S3_BUCKET_PUBLIC", &s3_bucket_private);
+        let default_storage_bucket_ref =
+            env_or("DEFAULT_STORAGE_BUCKET_REF", &s3_bucket_private);
+        let s3_timeout_secs = parse_num("S3_TIMEOUT_SECS", 15)?;
+        let s3_io_timeout_secs = parse_num("S3_IO_TIMEOUT_SECS", 60)?;
+        let s3_max_retries = parse_num("S3_MAX_RETRIES", 3)?;
+
+        let cache_dir = PathBuf::from(env_or("CACHE_DIR", "/var/lib/file-api/cache"));
+        let cache_memory_bytes = parse_num("CACHE_MEMORY_BYTES", 512 * 1024 * 1024)?;
+        let cache_disk_bytes = parse_num("CACHE_DISK_BYTES", 20 * 1024 * 1024 * 1024)?;
+        let cache_max_object_bytes = parse_num("CACHE_MAX_OBJECT_BYTES", 4 * 1024 * 1024)?;
+        let cache_file_size_bytes = parse_num("CACHE_FILE_SIZE_BYTES", 64 * 1024 * 1024)?;
+        let cache_direct_io = parse_bool("CACHE_DIRECT_IO", false)?;
+        let cache_max_inflight_downloads = parse_num("CACHE_MAX_INFLIGHT_DOWNLOADS", 256)?;
+
+        let upload_max_single_bytes = parse_num("UPLOAD_MAX_SINGLE_BYTES", 67_108_864)?;
+        let upload_presign_ttl_secs = parse_num("UPLOAD_PRESIGN_TTL_SECS", 900)?;
+        let download_url_ttl_secs = parse_num("DOWNLOAD_URL_TTL_SECS", 900)?;
+        let proxy_upload_enabled = parse_bool("PROXY_UPLOAD_ENABLED", true)?;
+        let proxy_upload_max_bytes = parse_num("PROXY_UPLOAD_MAX_BYTES", 10_485_760)?;
+
+        let seed_default_quota_bytes =
+            parse_num("SEED_DEFAULT_QUOTA_BYTES", 100 * 1024 * 1024 * 1024_i64)?;
+        let seed_default_quota_max_file_bytes = parse_num(
+            "SEED_DEFAULT_QUOTA_MAX_FILE_BYTES",
+            i64::try_from(upload_max_single_bytes).unwrap_or(67_108_864),
+        )?;
+
+        let worker_enabled = parse_bool("WORKER_ENABLED", true)?;
+        let worker_concurrency = parse_num("WORKER_CONCURRENCY", 4)?;
+        let worker_poll_interval_ms = parse_num("WORKER_POLL_INTERVAL_MS", 2_000)?;
+
+        let cfg = Self {
+            database_url,
+            api_addr,
+            download_addr,
+            public_api_base_url,
+            public_download_base_url,
+            api_key_pepper,
+            session_pepper,
+            download_signing_secret,
+            cookie_secure,
+            cors_allowed_origins,
+            session_ttl_secs,
+            admin_bootstrap_email,
+            admin_bootstrap_password,
+            seed_project_slug,
+            seed_project_name,
+            default_storage_bucket_ref,
+            seed_default_quota_bytes,
+            seed_default_quota_max_file_bytes,
+            s3_internal_endpoint,
+            s3_public_endpoint,
+            s3_region,
+            s3_access_key_id,
+            s3_secret_access_key,
+            s3_force_path_style,
+            s3_bucket_private,
+            s3_bucket_public,
+            s3_timeout_secs,
+            s3_io_timeout_secs,
+            s3_max_retries,
+            cache_dir,
+            cache_memory_bytes,
+            cache_disk_bytes,
+            cache_max_object_bytes,
+            cache_file_size_bytes,
+            cache_direct_io,
+            cache_max_inflight_downloads,
+            upload_max_single_bytes,
+            upload_presign_ttl_secs,
+            download_url_ttl_secs,
+            proxy_upload_enabled,
+            proxy_upload_max_bytes,
+            worker_enabled,
+            worker_concurrency,
+            worker_poll_interval_ms,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validates cross-field invariants.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.database_url.trim().is_empty() {
+            return Err(ConfigError::Invalid("DATABASE_URL must not be empty".to_owned()));
+        }
+        if self.api_key_pepper.is_empty() {
+            return Err(ConfigError::Invalid(
+                "API_KEY_PEPPER must not be empty".to_owned(),
+            ));
+        }
+        if self.download_signing_secret.is_empty() {
+            return Err(ConfigError::Invalid(
+                "DOWNLOAD_SIGNING_SECRET must not be empty".to_owned(),
+            ));
+        }
+        if self.upload_max_single_bytes == 0 {
+            return Err(ConfigError::Invalid(
+                "UPLOAD_MAX_SINGLE_BYTES must be > 0".to_owned(),
+            ));
+        }
+        if self.upload_presign_ttl_secs == 0 {
+            return Err(ConfigError::Invalid(
+                "UPLOAD_PRESIGN_TTL_SECS must be > 0".to_owned(),
+            ));
+        }
+        if self.download_url_ttl_secs == 0 {
+            return Err(ConfigError::Invalid(
+                "DOWNLOAD_URL_TTL_SECS must be > 0".to_owned(),
+            ));
+        }
+        if self.worker_concurrency == 0 {
+            return Err(ConfigError::Invalid(
+                "WORKER_CONCURRENCY must be > 0".to_owned(),
+            ));
+        }
+        if self.worker_poll_interval_ms == 0 {
+            return Err(ConfigError::Invalid(
+                "WORKER_POLL_INTERVAL_MS must be > 0".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Builds the `storage::StorageConfig` contract for `OpenDalStorage`.
+    #[must_use]
+    pub fn storage_config(&self) -> StorageConfig {
+        StorageConfig {
+            internal_endpoint: self.s3_internal_endpoint.clone(),
+            public_endpoint: self.s3_public_endpoint.clone(),
+            region: self.s3_region.clone(),
+            access_key_id: self.s3_access_key_id.clone(),
+            secret_access_key: self.s3_secret_access_key.clone(),
+            force_path_style: self.s3_force_path_style,
+            default_bucket: self.default_storage_bucket_ref.clone(),
+            timeout_secs: self.s3_timeout_secs,
+            io_timeout_secs: self.s3_io_timeout_secs,
+            max_retries: self.s3_max_retries,
+        }
+    }
+
+    /// Builds the `cache::CacheConfig` contract for `FoyerSmallFileCache`.
+    #[must_use]
+    pub fn cache_config(&self) -> CacheConfig {
+        CacheConfig {
+            dir: self.cache_dir.clone(),
+            memory_bytes: self.cache_memory_bytes,
+            disk_bytes: self.cache_disk_bytes,
+            max_object_bytes: self.cache_max_object_bytes,
+            file_size_bytes: self.cache_file_size_bytes,
+            direct_io: self.cache_direct_io,
+            max_inflight_downloads: self.cache_max_inflight_downloads,
+        }
+    }
+
+    /// Returns the default physical storage bucket reference for a logical bucket visibility.
+    #[must_use]
+    pub fn resolve_bucket_ref(&self, visibility: Visibility) -> &str {
+        match visibility {
+            Visibility::Private => &self.s3_bucket_private,
+            Visibility::Public => &self.s3_bucket_public,
+        }
+    }
+
+    #[must_use]
+    pub const fn upload_presign_ttl(&self) -> Duration {
+        Duration::from_secs(self.upload_presign_ttl_secs)
+    }
+
+    #[must_use]
+    pub const fn download_url_ttl(&self) -> Duration {
+        Duration::from_secs(self.download_url_ttl_secs)
+    }
+
+    #[must_use]
+    pub const fn session_ttl(&self) -> Duration {
+        Duration::from_secs(self.session_ttl_secs)
+    }
+}
+
+fn required_env(name: &'static str) -> Result<String, ConfigError> {
+    match env::var(name) {
+        Ok(v) if !v.trim().is_empty() => Ok(v),
+        _ => Err(ConfigError::MissingEnv(name)),
+    }
+}
+
+fn env_opt(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+fn env_or(name: &str, default: &str) -> String {
+    env_opt(name).unwrap_or_else(|| default.to_owned())
+}
+
+fn env_any(names: &[&str], default: &str) -> String {
+    for name in names {
+        if let Some(v) = env_opt(name) {
+            return v;
+        }
+    }
+    default.to_owned()
+}
+
+fn parse_bool(name: &'static str, default: bool) -> Result<bool, ConfigError> {
+    let Some(raw) = env_opt(name) else {
+        return Ok(default);
+    };
+    parse_bool_value(name, &raw)
+}
+
+fn parse_bool_any(names: &[&'static str], default: bool) -> Result<bool, ConfigError> {
+    for name in names {
+        if let Some(raw) = env_opt(name) {
+            return parse_bool_value(name, &raw);
+        }
+    }
+    Ok(default)
+}
+
+fn parse_bool_value(name: &'static str, raw: &str) -> Result<bool, ConfigError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        _ => Err(ConfigError::InvalidEnv {
+            name,
+            reason: format!("expected boolean, got '{raw}'"),
+        }),
+    }
+}
+
+fn parse_num<T>(name: &'static str, default: T) -> Result<T, ConfigError>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    let Some(raw) = env_opt(name) else {
+        return Ok(default);
+    };
+    raw.trim().parse::<T>().map_err(|err| ConfigError::InvalidEnv {
+        name,
+        reason: err.to_string(),
+    })
+}
+
+fn trim_trailing_slash(mut s: String) -> String {
+    while s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
