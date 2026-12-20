@@ -81,7 +81,6 @@ where
         return Ok(op().await?.into_response(false));
     };
 
-    let project_id = ctx.project_id();
     let actor_scope = ctx.actor_scope_key();
     let method = req_scope.method;
     let path_template = req_scope.path_template;
@@ -89,9 +88,11 @@ where
 
     let outcome = state
         .idempotency
-        .claim(project_id, &actor_scope, method, path_template, key, raw_body)
+        .claim(&actor_scope, method, path_template, key, raw_body)
         .await
-        .map_err(|e| ApiError::with_context(e, meta.request_id.clone(), Some(meta.instance.clone())))?;
+        .map_err(|e| {
+            ApiError::with_context(e, meta.request_id.clone(), Some(meta.instance.clone()))
+        })?;
 
     match outcome {
         IdempotencyOutcome::Proceed => {}
@@ -104,7 +105,9 @@ where
             let mut out = JsonMutationOutput::new(status, body.unwrap_or(serde_json::Value::Null));
             if let Some(serde_json::Value::Object(map)) = headers {
                 for (k, v) in map {
-                    if let (Ok(name), Some(val_str)) = (HeaderName::from_bytes(k.as_bytes()), v.as_str()) {
+                    if let (Ok(name), Some(val_str)) =
+                        (HeaderName::from_bytes(k.as_bytes()), v.as_str())
+                    {
                         if let Ok(val) = HeaderValue::from_str(val_str) {
                             out.headers.insert(name, val);
                         }
@@ -139,7 +142,7 @@ where
             };
             if let Err(err) = state
                 .idempotency
-                .store(project_id, &actor_scope, method, path_template, key, snapshot)
+                .store(&actor_scope, method, path_template, key, snapshot)
                 .await
             {
                 tracing::warn!(error = %err, "failed to store idempotency response");
@@ -147,10 +150,9 @@ where
             Ok(out.into_response(false))
         }
         Err(api_err) => {
-            // Release incomplete slot on errors so retries with corrected/retried requests succeed.
             if let Err(rel_err) = state
                 .idempotency
-                .release(project_id, &actor_scope, method, path_template, key)
+                .release(&actor_scope, method, path_template, key)
                 .await
             {
                 tracing::warn!(error = %rel_err, "failed to release idempotency slot");
@@ -168,7 +170,10 @@ fn serialize_safe_headers(headers: &HeaderMap) -> Option<serde_json::Value> {
     let mut map = serde_json::Map::new();
     for key in [header::ETAG, header::LOCATION] {
         if let Some(val) = headers.get(&key).and_then(|v| v.to_str().ok()) {
-            map.insert(key.as_str().to_owned(), serde_json::Value::String(val.to_owned()));
+            map.insert(
+                key.as_str().to_owned(),
+                serde_json::Value::String(val.to_owned()),
+            );
         }
     }
     if map.is_empty() {

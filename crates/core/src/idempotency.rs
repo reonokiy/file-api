@@ -5,7 +5,6 @@ use crate::db_err::map_db_err;
 use api_types::AppError;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
-use uuid::Uuid;
 
 const IDEMPOTENCY_TTL_HOURS: i64 = 24;
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 255;
@@ -35,7 +34,7 @@ pub struct StoredIdempotencyResponse<'a> {
     pub headers: Option<&'a serde_json::Value>,
 }
 
-/// Service storing idempotency records scoped by `(project_id, actor_id:method:path_template:key)`.
+/// Service storing idempotency records scoped by `(actor_scope, key)`.
 #[derive(Debug, Clone)]
 pub struct IdempotencyService {
     pool: PgPool,
@@ -47,16 +46,11 @@ impl IdempotencyService {
         Self { pool }
     }
 
-    /// Formats the scoped DB key preventing cross-actor/method/route collisions.
+    /// Formats the scoped DB key preventing cross-method/route collisions.
     #[must_use]
-    pub fn scoped_key(
-        actor_scope: &str,
-        method: &str,
-        path_template: &str,
-        client_key: &str,
-    ) -> String {
+    pub fn scoped_key(method: &str, path_template: &str, client_key: &str) -> String {
         format!(
-            "{actor_scope}:{}:{path_template}:{client_key}",
+            "{}:{path_template}:{client_key}",
             method.to_ascii_uppercase()
         )
     }
@@ -64,7 +58,6 @@ impl IdempotencyService {
     /// Attempts to claim an idempotency slot with a 24-hour TTL.
     pub async fn claim(
         &self,
-        project_id: Uuid,
         actor_scope: &str,
         method: &str,
         path_template: &str,
@@ -78,7 +71,7 @@ impl IdempotencyService {
             ));
         }
 
-        let scoped_key = Self::scoped_key(actor_scope, method, path_template, client_key);
+        let scoped_key = Self::scoped_key(method, path_template, client_key);
         let request_hash = sha256_bytes(request_body).to_vec();
         let method_upper = method.to_ascii_uppercase();
         let expires_at = Utc::now() + chrono::Duration::hours(IDEMPOTENCY_TTL_HOURS);
@@ -86,13 +79,13 @@ impl IdempotencyService {
         let inserted = sqlx::query(
             r#"
             INSERT INTO idempotency_keys (
-                project_id, key, request_method, request_path, request_hash, expires_at
+                actor_scope, key, request_method, request_path, request_hash, expires_at
             )
             VALUES ($1, $2, $3, $4, $5, $6)
-            ON CONFLICT (project_id, key) DO NOTHING
+            ON CONFLICT (actor_scope, key) DO NOTHING
             "#,
         )
-        .bind(project_id)
+        .bind(actor_scope)
         .bind(&scoped_key)
         .bind(&method_upper)
         .bind(path_template)
@@ -120,17 +113,16 @@ impl IdempotencyService {
             r#"
             SELECT request_hash, status_code, response_body, response_headers, expires_at
             FROM idempotency_keys
-            WHERE project_id = $1 AND key = $2
+            WHERE actor_scope = $1 AND key = $2
             "#,
         )
-        .bind(project_id)
+        .bind(actor_scope)
         .bind(&scoped_key)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| map_db_err(e, "lookup existing idempotency key"))?;
 
         let Some(row) = existing else {
-            // Raced with a release/prune; ask caller to treat as in-progress or retry.
             return Ok(IdempotencyOutcome::InProgress);
         };
 
@@ -147,10 +139,10 @@ impl IdempotencyService {
                     response_headers = NULL,
                     created_at = now(),
                     expires_at = $6
-                WHERE project_id = $1 AND key = $2 AND expires_at <= now()
+                WHERE actor_scope = $1 AND key = $2 AND expires_at <= now()
                 "#,
             )
-            .bind(project_id)
+            .bind(actor_scope)
             .bind(&scoped_key)
             .bind(&method_upper)
             .bind(path_template)
@@ -183,7 +175,7 @@ impl IdempotencyService {
     }
 
     /// Converts [`IdempotencyOutcome::InProgress`] and [`IdempotencyOutcome::PayloadMismatch`]
-    /// into standard API errors (`409 request_in_progress` and `422 idempotency_key_payload_mismatch`).
+    /// into standard API errors.
     pub fn check_outcome_error(outcome: &IdempotencyOutcome) -> Result<(), AppError> {
         match outcome {
             IdempotencyOutcome::InProgress => Err(AppError::Conflict {
@@ -202,22 +194,21 @@ impl IdempotencyService {
     /// Stores the final HTTP response for a claimed idempotency slot.
     pub async fn store(
         &self,
-        project_id: Uuid,
         actor_scope: &str,
         method: &str,
         path_template: &str,
         client_key: &str,
         response: StoredIdempotencyResponse<'_>,
     ) -> Result<(), AppError> {
-        let scoped_key = Self::scoped_key(actor_scope, method, path_template, client_key.trim());
+        let scoped_key = Self::scoped_key(method, path_template, client_key.trim());
         sqlx::query(
             r#"
             UPDATE idempotency_keys
             SET status_code = $3, response_body = $4, response_headers = $5
-            WHERE project_id = $1 AND key = $2
+            WHERE actor_scope = $1 AND key = $2
             "#,
         )
-        .bind(project_id)
+        .bind(actor_scope)
         .bind(&scoped_key)
         .bind(i32::from(response.status_code))
         .bind(response.body)
@@ -228,20 +219,19 @@ impl IdempotencyService {
         Ok(())
     }
 
-    /// Deletes an incomplete claim (e.g. on transient 5xx) so the client can safely retry.
+    /// Deletes an incomplete claim (e.g. on errors) so the client can safely retry.
     pub async fn release(
         &self,
-        project_id: Uuid,
         actor_scope: &str,
         method: &str,
         path_template: &str,
         client_key: &str,
     ) -> Result<(), AppError> {
-        let scoped_key = Self::scoped_key(actor_scope, method, path_template, client_key.trim());
+        let scoped_key = Self::scoped_key(method, path_template, client_key.trim());
         sqlx::query(
-            "DELETE FROM idempotency_keys WHERE project_id = $1 AND key = $2 AND status_code IS NULL",
+            "DELETE FROM idempotency_keys WHERE actor_scope = $1 AND key = $2 AND status_code IS NULL",
         )
-        .bind(project_id)
+        .bind(actor_scope)
         .bind(&scoped_key)
         .execute(&self.pool)
         .await

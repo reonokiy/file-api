@@ -23,12 +23,11 @@ mod tests {
     #[test]
     fn prefixed_ids_round_trip() {
         let cases = [
-            (ProjectId::new_v7().to_string(), "proj_"),
             (UserId::new_v7().to_string(), "usr_"),
             (ApiKeyId::new_v7().to_string(), "key_"),
-            (BucketId::new_v7().to_string(), "bkt_"),
-            (FileId::new_v7().to_string(), "file_"),
+            (NodeId::new_v7().to_string(), "node_"),
             (UploadId::new_v7().to_string(), "upl_"),
+            (AclId::new_v7().to_string(), "acl_"),
             (RequestId::new_v7().to_string(), "req_"),
         ];
 
@@ -39,29 +38,29 @@ mod tests {
             );
         }
 
-        let id = FileId::new_v7();
+        let id = NodeId::new_v7();
         let s = id.to_string();
-        assert_eq!(FileId::from_str(&s).unwrap(), id);
+        assert_eq!(NodeId::from_str(&s).unwrap(), id);
 
         let json = serde_json::to_string(&id).unwrap();
         assert_eq!(json, format!("\"{s}\""));
-        let decoded: FileId = serde_json::from_str(&json).unwrap();
+        let decoded: NodeId = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, id);
     }
 
     #[test]
     fn prefixed_id_rejects_wrong_prefix_and_bad_uuid() {
-        let bucket_id = BucketId::new_v7().to_string();
-        let err = FileId::from_str(&bucket_id).unwrap_err();
+        let acl_id = AclId::new_v7().to_string();
+        let err = NodeId::from_str(&acl_id).unwrap_err();
         assert!(matches!(
             err,
             ParseIdError::InvalidPrefix {
-                expected: "file_",
+                expected: "node_",
                 ..
             }
         ));
 
-        let err = FileId::from_str("file_not-a-uuid").unwrap_err();
+        let err = NodeId::from_str("node_not-a-uuid").unwrap_err();
         assert!(matches!(err, ParseIdError::InvalidUuid { .. }));
     }
 
@@ -78,14 +77,14 @@ mod tests {
 
     #[test]
     fn app_error_maps_to_problem_details() {
-        let quota_err = AppError::quota_exceeded("project storage quota exceeded");
+        let quota_err = AppError::quota_exceeded("user storage quota exceeded");
         assert_eq!(quota_err.http_status(), StatusCode::FORBIDDEN);
         assert_eq!(quota_err.error_code(), "quota_exceeded");
         assert!(!quota_err.retryable());
 
         let problem = quota_err.to_problem_details(
             Some(RequestId::new_v7().to_string()),
-            Some("/v1/uploads".to_owned()),
+            Some("/v1/fs/uploads".to_owned()),
         );
         let value = serde_json::to_value(&problem).unwrap();
         assert_eq!(value["type"], "https://errors.file-api.dev/quota_exceeded");
@@ -114,7 +113,7 @@ mod tests {
     }
 
     #[test]
-    fn upload_instruction_serializes_as_tagged_union() {
+    fn upload_instruction_serializes_and_defaults_overwrite_true() {
         let single = UploadInstruction::Single {
             method: "PUT".to_owned(),
             url: "https://example.invalid/staging/x".to_owned(),
@@ -125,21 +124,20 @@ mod tests {
         assert_eq!(v["mode"], "single");
         assert_eq!(v["method"], "PUT");
 
-        let mp = UploadInstruction::Multipart {
-            part_size_bytes: 8 * 1024 * 1024,
-            total_parts: 4,
-            expires_at: Utc::now(),
-        };
-        let v = serde_json::to_value(&mp).unwrap();
-        assert_eq!(v["mode"], "multipart");
-        assert_eq!(v["total_parts"], 4);
+        let req: UploadInitRequest =
+            serde_json::from_str(r#"{"path":"/me/a.png","size_bytes":123}"#).unwrap();
+        assert!(req.overwrite);
+        assert!(req.content_type.is_none());
     }
 
     #[test]
-    fn role_ordering_works() {
-        assert!(Role::Owner.at_least(Role::Admin));
-        assert!(Role::Admin.at_least(Role::Developer));
-        assert!(Role::Developer.at_least(Role::Viewer));
-        assert!(!Role::Viewer.at_least(Role::Developer));
+    fn role_and_permission_ordering_works() {
+        assert!(Role::Admin.at_least(Role::Member));
+        assert!(!Role::Member.at_least(Role::Admin));
+        assert!(Permission::Write.allows(Permission::Read));
+        assert!(Permission::Read.allows(Permission::None));
+        assert!(!Permission::Read.allows(Permission::Write));
+        assert_eq!(Permission::Write.min(Permission::Read), Permission::Read);
+        assert_eq!(Permission::None.min(Permission::Write), Permission::None);
     }
 }

@@ -2,8 +2,9 @@
 
 use cache::SmallFileCache;
 use file_api_core::{
-    AdminDashboardService, ApiKeyService, AppConfig, AuditService, AuthService, BucketService,
-    DownloadUrlSigner, FileService, IdempotencyService, OidcService, QuotaService, UploadService,
+    AclService, AdminDashboardService, ApiKeyService, AppConfig, AuditService, AuthService,
+    DownloadUrlSigner, FsService, IdempotencyService, OidcService, QuotaService, UploadService,
+    UserService,
 };
 use prometheus_client::registry::Registry;
 use sqlx::PgPool;
@@ -12,9 +13,9 @@ use std::time::{Duration, Instant};
 use storage::ObjectStorage;
 use tokio::sync::RwLock;
 
-/// Session cookie name for human Admin Console authentication.
+/// Session cookie name for human session authentication (`admin` and `member`).
 pub const SESSION_COOKIE_NAME: &str = "file_api_session";
-/// Login-CSRF binding cookie scoped strictly to `/v1/admin/auth/oidc`.
+/// Login-CSRF binding cookie scoped strictly to `/v1/auth/oidc`.
 pub const OIDC_BIND_COOKIE_NAME: &str = "file_api_oidc_bind";
 /// CSRF header required on mutating cookie-authenticated requests.
 pub const CSRF_HEADER_NAME: &str = "x-csrf-token";
@@ -24,8 +25,6 @@ pub const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
 /// Default body size limit for JSON control-plane endpoints (`2 MiB`).
 pub const JSON_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
-/// Extra framing headroom allowed on multipart `/v1/files/proxy` uploads (`1 MiB`).
-pub const PROXY_MULTIPART_OVERHEAD_BYTES: usize = 1024 * 1024;
 /// Cache duration for upstream storage readiness probes so `/health/ready` stays cheap.
 pub const READINESS_CACHE_TTL: Duration = Duration::from_secs(5);
 
@@ -46,9 +45,10 @@ pub struct AppState {
     pub auth: AuthService,
     pub oidc: OidcService,
     pub api_keys: ApiKeyService,
-    pub buckets: BucketService,
+    pub acls: AclService,
+    pub users: UserService,
+    pub fs: FsService,
     pub uploads: UploadService,
-    pub files: FileService,
     pub quota: QuotaService,
     pub idempotency: IdempotencyService,
     pub audit: AuditService,
@@ -63,14 +63,14 @@ impl std::fmt::Debug for AppState {
         f.debug_struct("AppState")
             .field("api_addr", &self.config.api_addr)
             .field("download_addr", &self.config.download_addr)
+            .field("s3_bucket", &self.config.s3_bucket)
             .field("has_metrics", &self.metrics.is_some())
             .finish()
     }
 }
 
 impl AppState {
-    /// Builds [`AppState`] and wires every `file-api-core` service from `config`, `pool`,
-    /// `storage`, `cache`, and an optional Prometheus [`Registry`].
+    /// Builds [`AppState`] and wires every `file-api-core` service.
     #[must_use]
     pub fn new(
         config: AppConfig,
@@ -93,37 +93,45 @@ impl AppState {
             config.oidc.clone(),
             config.oidc_provider_name.clone(),
             config.session_pepper.as_bytes(),
-            config.seed_project_slug.clone(),
-            config.seed_project_name.clone(),
+            config.default_user_quota_bytes,
         );
         let api_keys = ApiKeyService::new(pool.clone(), config.api_key_pepper.as_bytes());
-        let buckets = BucketService::new(
+        let acls = AclService::new(pool.clone());
+        let users = UserService::new(pool.clone());
+        let fs = FsService::new(
             pool.clone(),
-            config.s3_region.clone(),
-            config.s3_bucket_private.clone(),
-            config.s3_bucket_public.clone(),
-            config.upload_max_single_bytes,
+            Arc::clone(&storage),
+            Arc::clone(&cache),
+            acls.clone(),
+            signer.clone(),
+            config.s3_bucket.clone(),
+            config.public_download_base_url.clone(),
+            config.download_url_ttl(),
+            config.system_quota_bytes,
+            config.max_concurrent_pending_uploads,
+            config.proxy_upload_enabled,
+            config.proxy_upload_max_bytes,
         );
         let uploads = UploadService::new(
             pool.clone(),
             Arc::clone(&storage),
+            Arc::clone(&cache),
+            acls.clone(),
+            config.s3_bucket.clone(),
+            config.system_quota_bytes,
+            config.max_concurrent_pending_uploads,
             config.upload_max_single_bytes,
             config.upload_presign_ttl(),
-            config.proxy_upload_enabled,
-            config.proxy_upload_max_bytes,
-        );
-        let files = FileService::new(
-            pool.clone(),
-            Arc::clone(&storage),
-            Arc::clone(&cache),
-            signer.clone(),
-            config.public_download_base_url.clone(),
-            config.download_url_ttl(),
         );
         let quota = QuotaService::new();
         let idempotency = IdempotencyService::new(pool.clone());
         let audit = AuditService::new(pool.clone());
-        let admin = AdminDashboardService::new(pool.clone(), Arc::clone(&cache));
+        let admin = AdminDashboardService::new(
+            pool.clone(),
+            Arc::clone(&cache),
+            config.system_quota_bytes,
+            config.s3_bucket.clone(),
+        );
 
         Self {
             config,
@@ -133,9 +141,10 @@ impl AppState {
             auth,
             oidc,
             api_keys,
-            buckets,
+            acls,
+            users,
+            fs,
             uploads,
-            files,
             quota,
             idempotency,
             audit,
@@ -146,7 +155,7 @@ impl AppState {
         }
     }
 
-    /// Returns cached storage health status (`5s` TTL) to avoid excessive B2 Class C HEAD probes.
+    /// Returns cached storage health status (`5s` TTL).
     pub async fn check_storage_health(&self) -> Result<(), String> {
         {
             let guard = self.storage_health_cache.read().await;
@@ -157,7 +166,7 @@ impl AppState {
             }
         }
 
-        let bucket = &self.config.default_storage_bucket_ref;
+        let bucket = &self.config.s3_bucket;
         let result = self
             .storage
             .health_check(bucket)

@@ -1,12 +1,13 @@
 //! OpenID Connect (OIDC) Authorization Code + PKCE (`S256`) login service.
 //!
-//! Security properties enforced here:
+//! Security properties preserved verbatim:
 //! - Random `state`, `nonce`, PKCE `code_verifier`, and Login-CSRF browser binding cookie.
 //! - `state` and browser binding tokens are stored only as `HMAC-SHA256(session_pepper, value)`.
 //! - Atomic single-use state consumption (`UPDATE ... WHERE consumed_at IS NULL AND expires_at > now()`).
 //! - Discovery `issuer` exact match, asymmetric-only JWS algorithms, JWKS signature verification
 //!   (auto-refreshing on unknown `kid` with a 30s cooldown), `iss`/`aud`/`azp`/`exp`/`nonce` validation.
-//! - Safe email linking & allowlist/domain authorization gate before creating a DB session.
+//! - Anti-email-hijack check returning `403 access_denied` when an email is already bound to another subject.
+//! - Auto-allocates unique `handle`, system `/users/{handle}` dir, and `quota_usage` row on provisioning.
 
 use crate::auth::AuthService;
 use crate::config::OidcConfig;
@@ -15,7 +16,8 @@ use crate::crypto::{
     sanitize_login_redirect,
 };
 use crate::db_err::map_db_err;
-use api_types::{AdminMeResponse, AppError, OidcConfigResponse, Role};
+use crate::users::{allocate_unique_handle, ensure_user_home_and_quota};
+use api_types::{AppError, AuthMeResponse, OidcConfigResponse, Role};
 use chrono::{DateTime, Utc};
 use jsonwebtoken::jwk::{Jwk, JwkSet};
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
@@ -43,7 +45,7 @@ pub struct OidcStartResult {
 /// Result returned by [`OidcService::complete_callback`].
 #[derive(Debug, Clone)]
 pub struct OidcCallbackResult {
-    pub me: AdminMeResponse,
+    pub me: AuthMeResponse,
     pub session_token: String,
     pub expires_at: DateTime<Utc>,
     pub redirect_to: String,
@@ -142,7 +144,7 @@ struct CachedJwks {
 }
 
 /// Service handling OIDC discovery, Authorization Code + PKCE flows, JWKS ID-token validation,
-/// user linking/provisioning, and optional RP-initiated end-session redirects.
+/// user linking/provisioning with home directory creation, and optional end-session redirects.
 #[derive(Clone)]
 pub struct OidcService {
     pool: PgPool,
@@ -150,8 +152,7 @@ pub struct OidcService {
     config: Option<OidcConfig>,
     provider_name: String,
     session_pepper: Vec<u8>,
-    seed_project_slug: String,
-    seed_project_name: String,
+    default_user_quota_bytes: i64,
     http: reqwest::Client,
     discovery_cache: Arc<RwLock<Option<CachedDiscovery>>>,
     jwks_cache: Arc<RwLock<Option<CachedJwks>>>,
@@ -175,8 +176,7 @@ impl OidcService {
         config: Option<OidcConfig>,
         provider_name: String,
         session_pepper: impl Into<Vec<u8>>,
-        seed_project_slug: String,
-        seed_project_name: String,
+        default_user_quota_bytes: i64,
     ) -> Self {
         let http = reqwest::Client::builder()
             .timeout(HTTP_TIMEOUT)
@@ -189,8 +189,7 @@ impl OidcService {
             config,
             provider_name,
             session_pepper: session_pepper.into(),
-            seed_project_slug,
-            seed_project_name,
+            default_user_quota_bytes,
             http,
             discovery_cache: Arc::new(RwLock::new(None)),
             jwks_cache: Arc::new(RwLock::new(None)),
@@ -207,7 +206,7 @@ impl OidcService {
         OidcConfigResponse {
             enabled: self.config.is_some(),
             provider_name: self.provider_name.clone(),
-            authorize_url: "/v1/admin/auth/oidc/start".to_owned(),
+            authorize_url: "/v1/auth/oidc/start".to_owned(),
         }
     }
 
@@ -269,7 +268,7 @@ impl OidcService {
     }
 
     /// Completes the OIDC callback, validates state/binding/PKCE/JWT, provisions or links the user,
-    /// and creates an `HttpOnly` DB-backed admin session.
+    /// and creates an `HttpOnly` DB-backed session.
     pub async fn complete_callback(
         &self,
         code: &str,
@@ -295,7 +294,6 @@ impl OidcService {
             redirect_to: String,
         }
 
-        // Single-use atomic consumption prevents replay attacks.
         let row: StateRow = sqlx::query_as(
             r#"
             UPDATE oidc_auth_states
@@ -335,7 +333,10 @@ impl OidcService {
             .verify_id_token(&token_resp.id_token, &discovery, cfg, &row.nonce)
             .await?;
 
-        let mut email = claims.email.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+        let mut email = claims
+            .email
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         let mut email_verified = claims.email_verified.unwrap_or(false);
         let mut display_name = claims
             .name
@@ -354,7 +355,10 @@ impl OidcService {
                         "invalid_oidc_token: userinfo subject does not match ID token subject",
                     ));
                 }
-                email = ui.email.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+                email = ui
+                    .email
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
                 email_verified = ui.email_verified.unwrap_or(email_verified);
                 if display_name.is_none() {
                     display_name = ui
@@ -407,7 +411,6 @@ impl OidcService {
     }
 
     /// Verifies an ID token against an explicit [`JwkSet`] and expected issuer/client/nonce.
-    /// Exposed primarily for unit testing and reuse.
     pub fn verify_id_token_with_jwks(
         token: &str,
         jwks: &JwkSet,
@@ -431,11 +434,30 @@ impl OidcService {
         ))
     }
 
+    /// Pure anti-email-hijack policy check: returns `Err(403 access_denied)` if an email row is
+    /// already bound to an OIDC issuer/subject.
+    pub fn ensure_email_linkable(
+        existing_issuer: Option<&str>,
+        existing_subject: Option<&str>,
+    ) -> Result<(), AppError> {
+        if existing_issuer.is_some() || existing_subject.is_some() {
+            return Err(AppError::Forbidden {
+                code: "access_denied",
+                message: "email is already linked to a different OIDC identity".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     fn require_config(&self) -> Result<&OidcConfig, AppError> {
-        self.config.as_ref().ok_or_else(|| AppError::ServiceUnavailable {
-            message: "OIDC authentication is not configured (set OIDC_ISSUER_URL and OIDC_CLIENT_ID)".to_owned(),
-            retry_after_seconds: None,
-        })
+        self.config
+            .as_ref()
+            .ok_or_else(|| AppError::ServiceUnavailable {
+                message:
+                    "OIDC authentication is not configured (set OIDC_ISSUER_URL and OIDC_CLIENT_ID)"
+                        .to_owned(),
+                retry_after_seconds: None,
+            })
     }
 
     async fn get_discovery(&self, cfg: &OidcConfig) -> Result<DiscoveryDocument, AppError> {
@@ -452,12 +474,15 @@ impl OidcService {
             "{}/.well-known/openid-configuration",
             cfg.issuer_url.trim_end_matches('/')
         );
-        let resp = self.http.get(&url).send().await.map_err(|e| {
-            AppError::UpstreamError {
-                message: format!("OIDC discovery request failed: {e}"),
-                retryable: true,
-            }
-        })?;
+        let resp =
+            self.http
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| AppError::UpstreamError {
+                    message: format!("OIDC discovery request failed: {e}"),
+                    retryable: true,
+                })?;
         if !resp.status().is_success() {
             return Err(AppError::UpstreamError {
                 message: format!("OIDC discovery returned HTTP {}", resp.status()),
@@ -502,12 +527,15 @@ impl OidcService {
             }
         }
 
-        let resp = self.http.get(jwks_uri).send().await.map_err(|e| {
-            AppError::UpstreamError {
-                message: format!("OIDC JWKS request failed: {e}"),
-                retryable: true,
-            }
-        })?;
+        let resp =
+            self.http
+                .get(jwks_uri)
+                .send()
+                .await
+                .map_err(|e| AppError::UpstreamError {
+                    message: format!("OIDC JWKS request failed: {e}"),
+                    retryable: true,
+                })?;
         if !resp.status().is_success() {
             return Err(AppError::UpstreamError {
                 message: format!("OIDC JWKS endpoint returned HTTP {}", resp.status()),
@@ -611,9 +639,8 @@ impl OidcService {
         cfg: &OidcConfig,
         expected_nonce: &str,
     ) -> Result<IdTokenClaims, AppError> {
-        let header = decode_header(id_token).map_err(|_| {
-            AppError::unauthorized("invalid_oidc_token: malformed ID token header")
-        })?;
+        let header = decode_header(id_token)
+            .map_err(|_| AppError::unauthorized("invalid_oidc_token: malformed ID token header"))?;
         if !is_allowed_jws_alg(header.alg) {
             return Err(AppError::unauthorized(format!(
                 "invalid_oidc_token: disallowed ID token signing algorithm {:?}",
@@ -626,7 +653,6 @@ impl OidcService {
             if jwks.find(kid).is_some() {
                 jwks
             } else {
-                // Unknown kid: refresh JWKS once (cooldown-guarded) for seamless key rotation.
                 self.get_jwks(&discovery.jwks_uri, true).await?
             }
         } else {
@@ -651,6 +677,7 @@ impl OidcService {
         struct UserRow {
             id: Uuid,
             email: String,
+            handle: String,
             display_name: Option<String>,
             is_active: bool,
             email_verified: bool,
@@ -663,9 +690,8 @@ impl OidcService {
             .is_some_and(|e| email_trusted && cfg.admin_emails.iter().any(|a| a == e));
         let is_allowed_domain = identity.email.as_deref().is_some_and(|e| {
             identity.email_verified
-                && e.split_once('@').is_some_and(|(_, domain)| {
-                    cfg.allowed_domains.iter().any(|d| d == domain)
-                })
+                && e.split_once('@')
+                    .is_some_and(|(_, domain)| cfg.allowed_domains.iter().any(|d| d == domain))
         });
 
         let mut tx = self
@@ -677,7 +703,7 @@ impl OidcService {
         // 1. Lookup by canonical (oidc_issuer, oidc_subject)
         let by_identity: Option<UserRow> = sqlx::query_as(
             r#"
-            SELECT id, email, display_name, is_active, email_verified
+            SELECT id, email, handle, display_name, is_active, email_verified
             FROM users
             WHERE oidc_issuer = $1 AND oidc_subject = $2
             "#,
@@ -688,7 +714,7 @@ impl OidcService {
         .await
         .map_err(|e| map_db_err(e, "lookup user by oidc identity"))?;
 
-        let user_id = if let Some(user) = by_identity {
+        let (user_id, handle) = if let Some(user) = by_identity {
             if !user.is_active {
                 return Err(AppError::Forbidden {
                     code: "access_denied",
@@ -700,7 +726,10 @@ impl OidcService {
                 .as_deref()
                 .filter(|_| email_trusted)
                 .unwrap_or(&user.email);
-            let next_display = identity.display_name.as_deref().or(user.display_name.as_deref());
+            let next_display = identity
+                .display_name
+                .as_deref()
+                .or(user.display_name.as_deref());
             let next_verified = user.email_verified || identity.email_verified;
 
             if next_email != user.email
@@ -721,57 +750,43 @@ impl OidcService {
                 .execute(&mut *tx)
                 .await;
             }
-            user.id
+            (user.id, user.handle)
         } else {
-            // 2. Link pre-seeded / existing user with matching verified email & no oidc_subject.
-            // If the email is already bound to a different (issuer, subject), deny cleanly
-            // rather than attempting an INSERT that hits users_email_key.
+            // 2. Link pre-seeded / existing user with matching trusted email & no oidc_subject.
+            // Anti-email-hijack: reject if email is already linked to a different OIDC identity.
             #[derive(sqlx::FromRow)]
             struct UserIdentityRow {
                 id: Uuid,
-                email: String,
+                handle: String,
                 display_name: Option<String>,
                 is_active: bool,
-                email_verified: bool,
                 oidc_issuer: Option<String>,
                 oidc_subject: Option<String>,
             }
 
-            let existing_by_email: Option<UserRow> = if let Some(email) =
-                identity.email.as_deref().filter(|_| email_trusted)
-            {
-                let row: Option<UserIdentityRow> = sqlx::query_as(
-                    r#"
-                    SELECT id, email, display_name, is_active, email_verified, oidc_issuer, oidc_subject
-                    FROM users
-                    WHERE email = $1
-                    "#,
-                )
-                .bind(email)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| map_db_err(e, "lookup pre-seeded user by email"))?;
-                if let Some(u) = row {
-                    if u.oidc_issuer.is_some() || u.oidc_subject.is_some() {
-                        return Err(AppError::Forbidden {
-                            code: "access_denied",
-                            message: "email is already linked to a different OIDC identity"
-                                .to_owned(),
-                        });
+            let existing_by_email: Option<UserIdentityRow> =
+                if let Some(email) = identity.email.as_deref().filter(|_| email_trusted) {
+                    let row: Option<UserIdentityRow> = sqlx::query_as(
+                        r#"
+                        SELECT id, handle, display_name, is_active, oidc_issuer, oidc_subject
+                        FROM users
+                        WHERE email = $1
+                        "#,
+                    )
+                    .bind(email)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| map_db_err(e, "lookup pre-seeded user by email"))?;
+                    if let Some(ref u) = row {
+                        Self::ensure_email_linkable(
+                            u.oidc_issuer.as_deref(),
+                            u.oidc_subject.as_deref(),
+                        )?;
                     }
-                    Some(UserRow {
-                        id: u.id,
-                        email: u.email,
-                        display_name: u.display_name,
-                        is_active: u.is_active,
-                        email_verified: u.email_verified,
-                    })
+                    row
                 } else {
                     None
-                }
-            } else {
-                None
-            };
+                };
 
             if let Some(user) = existing_by_email {
                 if !user.is_active {
@@ -800,110 +815,58 @@ impl OidcService {
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| map_db_err(e, "link oidc identity to existing user"))?;
-                user.id
-            } else if is_admin_email || is_allowed_domain {
-                // 3. JIT provisioning allowed by OIDC_ADMIN_EMAILS or OIDC_ALLOWED_DOMAINS
+                (user.id, user.handle)
+            } else if is_admin_email || is_allowed_domain || (cfg.allow_any_user && email_trusted) {
+                // 3. JIT provisioning allowed by OIDC_ADMIN_EMAILS, OIDC_ALLOWED_DOMAINS, or OIDC_ALLOW_ANY_USER.
                 let email = identity.email.as_deref().ok_or_else(|| AppError::Forbidden {
                     code: "access_denied",
                     message: "OIDC identity must include an email address".to_owned(),
                 })?;
+                let role = if is_admin_email {
+                    Role::Admin
+                } else {
+                    cfg.default_role
+                };
+                let handle = allocate_unique_handle(&mut tx, email, &identity.subject).await?;
                 let user_id = Uuid::now_v7();
                 sqlx::query(
                     r#"
                     INSERT INTO users (
-                        id, email, display_name, is_active, oidc_issuer, oidc_subject, email_verified
+                        id, email, handle, display_name, role, is_active,
+                        oidc_issuer, oidc_subject, email_verified, quota_bytes
                     )
-                    VALUES ($1, $2, $3, true, $4, $5, $6)
+                    VALUES ($1, $2, $3, $4, $5, true, $6, $7, $8, $9)
                     "#,
                 )
                 .bind(user_id)
                 .bind(email)
+                .bind(&handle)
                 .bind(identity.display_name.as_deref())
+                .bind(role.as_str())
                 .bind(&identity.issuer)
                 .bind(&identity.subject)
                 .bind(identity.email_verified)
+                .bind(self.default_user_quota_bytes)
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| map_db_err(e, "provision oidc user"))?;
-                user_id
+                (user_id, handle)
             } else {
                 return Err(AppError::Forbidden {
                     code: "access_denied",
-                    message: "account is not authorized to access this admin console".to_owned(),
+                    message: "account is not authorized to sign in".to_owned(),
                 });
             }
         };
 
-        // 4. Ensure project membership for allowlisted admins/domains; reject orphaned users.
-        if is_admin_email || is_allowed_domain {
-            let project_id = self.resolve_default_project_id(&mut tx).await?;
-            let role = if is_admin_email {
-                Role::Owner
-            } else {
-                cfg.default_role
-            };
-            sqlx::query(
-                r#"
-                INSERT INTO project_members (project_id, user_id, role)
-                VALUES ($1, $2, $3)
-                ON CONFLICT (project_id, user_id) DO NOTHING
-                "#,
-            )
-            .bind(project_id)
-            .bind(user_id)
-            .bind(role.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| map_db_err(e, "ensure oidc project membership"))?;
-        }
-
-        let has_membership: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM project_members WHERE user_id = $1)",
-        )
-        .bind(user_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| map_db_err(e, "check project membership"))?;
-
-        if !has_membership {
-            return Err(AppError::Forbidden {
-                code: "access_denied",
-                message: "user has no project membership".to_owned(),
-            });
-        }
+        // Always ensure home dir `/users/{handle}` and `'user:<id>'` quota row exist.
+        ensure_user_home_and_quota(&mut tx, user_id, &handle).await?;
 
         tx.commit()
             .await
             .map_err(|e| map_db_err(e, "commit oidc user transaction"))?;
 
         Ok(user_id)
-    }
-
-    async fn resolve_default_project_id(
-        &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    ) -> Result<Uuid, AppError> {
-        let existing: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM projects WHERE slug = $1")
-                .bind(&self.seed_project_slug)
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(|e| map_db_err(e, "lookup default project"))?;
-        if let Some(id) = existing {
-            return Ok(id);
-        }
-        let fallback: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM projects ORDER BY created_at ASC LIMIT 1")
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(|e| map_db_err(e, "lookup fallback project"))?;
-        if let Some(id) = fallback {
-            return Ok(id);
-        }
-        Err(AppError::internal(format!(
-            "default project '{}' ({}) does not exist; run seed first",
-            self.seed_project_slug, self.seed_project_name
-        )))
     }
 }
 
@@ -943,9 +906,8 @@ fn verify_jwt_claims(
     client_id: &str,
     expected_nonce: &str,
 ) -> Result<IdTokenClaims, AppError> {
-    let header = decode_header(id_token).map_err(|_| {
-        AppError::unauthorized("invalid_oidc_token: malformed ID token header")
-    })?;
+    let header = decode_header(id_token)
+        .map_err(|_| AppError::unauthorized("invalid_oidc_token: malformed ID token header"))?;
     if !is_allowed_jws_alg(header.alg) {
         return Err(AppError::unauthorized(format!(
             "invalid_oidc_token: disallowed ID token signing algorithm {:?}",

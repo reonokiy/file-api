@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use file_api_core::{
-    enqueue_job, EmptyJobPayload, JOB_FILE_EXPIRE_TTL, JOB_MAINTENANCE_PRUNE,
+    enqueue_job, EmptyJobPayload, JOB_MAINTENANCE_PRUNE, JOB_NODE_EXPIRE_TTL,
     JOB_UPLOAD_CLEANUP_EXPIRED,
 };
 use sqlx::PgPool;
@@ -11,7 +11,6 @@ use std::time::Duration;
 use uuid::Uuid;
 
 /// Fixed 64-bit transaction-scoped advisory lock key for periodic job scheduling.
-/// Never held as a session lock (PgBouncer transaction-pooling safe).
 const SCHEDULER_ADVISORY_XACT_LOCK_KEY: i64 = 7_418_293_051_202_601;
 
 /// Configuration for [`crate::WorkerRunner`].
@@ -24,7 +23,6 @@ pub struct WorkerConfig {
     pub scheduler_interval: Duration,
     pub base_backoff: Duration,
     pub max_backoff: Duration,
-    /// Optional queue filter; empty means process all queues.
     pub queues: Vec<String>,
     pub batch_size: i64,
     pub prune_done_after_days: i64,
@@ -65,7 +63,7 @@ pub struct JobRecord {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Computes bounded exponential backoff with deterministic/caller-supplied jitter fraction in `[0.0, 0.25]`.
+/// Computes bounded exponential backoff with jitter fraction in `[0.0, 0.25]`.
 #[must_use]
 pub fn calculate_backoff(
     attempts: i32,
@@ -87,7 +85,7 @@ pub fn calculate_backoff(
     Duration::from_millis(bounded_ms.saturating_add(jitter_ms).min(cap_ms))
 }
 
-/// Lightweight deterministic-enough jitter value derived from a job ID and attempt count (`[0.0, 1.0)`).
+/// Deterministic jitter value derived from a job ID and attempt count (`[0.0, 1.0)`).
 #[must_use]
 pub fn job_jitter_unit(job_id: Uuid, attempts: i32) -> f64 {
     let bytes = job_id.as_bytes();
@@ -174,8 +172,7 @@ pub async fn mark_done(pool: &PgPool, job_id: Uuid, worker_id: &str) -> Result<(
     Ok(())
 }
 
-/// Reschedules a failed job with exponential backoff + jitter, or moves it to `dead`
-/// once `attempts >= max_attempts`.
+/// Reschedules a failed job with exponential backoff + jitter, or moves it to `dead`.
 pub async fn mark_failed(
     pool: &PgPool,
     job: &JobRecord,
@@ -230,7 +227,6 @@ pub async fn mark_failed(
 }
 
 /// Reclaims stale `running` jobs whose `locked_until` lease has expired.
-/// Moves exhausted jobs to `dead`, otherwise returns them to `pending`.
 pub async fn reap_stale_jobs(pool: &PgPool) -> Result<u64, sqlx::Error> {
     let res = sqlx::query(
         r#"
@@ -275,8 +271,8 @@ pub async fn enqueue_periodic_jobs(pool: &PgPool, now: DateTime<Utc>) -> Result<
         inserted += 1;
     }
 
-    let ttl_key = schedule_idempotency_key(JOB_FILE_EXPIRE_TTL, now);
-    if enqueue_job(&mut tx, JOB_FILE_EXPIRE_TTL, &empty, Some(&ttl_key), 3)
+    let ttl_key = schedule_idempotency_key(JOB_NODE_EXPIRE_TTL, now);
+    if enqueue_job(&mut tx, JOB_NODE_EXPIRE_TTL, &empty, Some(&ttl_key), 3)
         .await?
         .is_some()
     {

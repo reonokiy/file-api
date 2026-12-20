@@ -17,7 +17,7 @@ pub use openapi::{build_openapi_from_parts, DOCS_HTML};
 pub use routes::{api_router, build_openapi, download_router};
 pub use state::{
     AppState, CSRF_HEADER_NAME, IDEMPOTENCY_KEY_HEADER, JSON_BODY_LIMIT_BYTES,
-    PROXY_MULTIPART_OVERHEAD_BYTES, REQUEST_ID_HEADER, SESSION_COOKIE_NAME,
+    OIDC_BIND_COOKIE_NAME, REQUEST_ID_HEADER, SESSION_COOKIE_NAME,
 };
 pub use storage;
 pub use worker;
@@ -55,19 +55,16 @@ mod tests {
             oidc_provider_name: "SSO".to_owned(),
             oidc: None,
             seed_admin_emails: vec!["admin@example.com".to_owned()],
-            seed_project_slug: "default".to_owned(),
-            seed_project_name: "Default".to_owned(),
-            default_storage_bucket_ref: "file-api-dev".to_owned(),
-            seed_default_quota_bytes: 1_000_000_000,
-            seed_default_quota_max_file_bytes: 67_108_864,
+            system_quota_bytes: 100 * 1024 * 1024 * 1024,
+            default_user_quota_bytes: 10 * 1024 * 1024 * 1024,
+            max_concurrent_pending_uploads: 50,
             s3_internal_endpoint: "http://127.0.0.1:9000".to_owned(),
             s3_public_endpoint: "http://localhost:9000".to_owned(),
             s3_region: "us-west-004".to_owned(),
             s3_access_key_id: "key".to_owned(),
             s3_secret_access_key: "secret".to_owned(),
             s3_force_path_style: true,
-            s3_bucket_private: "file-api-dev".to_owned(),
-            s3_bucket_public: "file-api-dev".to_owned(),
+            s3_bucket: "file-api-dev".to_owned(),
             s3_timeout_secs: 5,
             s3_io_timeout_secs: 10,
             s3_max_retries: 1,
@@ -122,7 +119,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openapi_json_and_yaml_are_valid_oas_31() {
+    async fn openapi_json_and_yaml_expose_vfs_routes_only() {
         let app = api_router(test_state());
 
         let json_resp = app
@@ -140,50 +137,69 @@ mod tests {
         let doc: serde_json::Value = serde_json::from_slice(&raw).unwrap();
 
         assert_eq!(doc["openapi"], "3.1.0");
-        assert!(doc["paths"]["/v1/uploads"]["post"].is_object());
-        assert!(doc["paths"]["/v1/uploads/{upload_id}/parts/presign"]["post"].is_object());
-        assert!(doc["paths"]["/v1/files/{file_id}/download-url"]["post"].is_object());
-        assert!(doc["paths"]["/v1/files/{file_id}/content"]["get"].is_object());
-        assert!(doc["paths"]["/v1/admin/usage"]["get"].is_object());
+
+        // Zero legacy bucket/project/admin-auth routes
+        assert!(doc["paths"]["/v1/buckets"].is_null());
+        assert!(doc["paths"]["/v1/projects"].is_null());
         assert!(doc["paths"]["/v1/admin/auth/login"].is_null());
-        assert!(doc["paths"]["/v1/admin/auth/oidc/config"]["get"].is_object());
-        assert!(doc["paths"]["/v1/admin/auth/oidc/start"]["get"].is_object());
-        assert!(doc["paths"]["/v1/admin/auth/oidc/callback"]["get"].is_object());
-        assert_eq!(
-            doc["paths"]["/v1/admin/auth/oidc/config"]["get"]["x-audience"],
-            "internal"
-        );
-        assert_eq!(
-            doc["paths"]["/v1/admin/auth/oidc/start"]["get"]["x-audience"],
-            "internal"
-        );
-        assert_eq!(
-            doc["paths"]["/v1/admin/auth/oidc/callback"]["get"]["x-audience"],
-            "internal"
-        );
+        assert!(doc["paths"]["/v1/admin/auth/oidc/config"].is_null());
         assert!(doc["paths"]["/health/live"].is_null());
-        assert!(doc["components"]["schemas"]["ProblemDetails"].is_object());
-        assert!(doc["components"]["securitySchemes"]["apiKeyAuth"].is_object());
-        assert!(doc["components"]["securitySchemes"]["adminSession"].is_object());
+
+        // Auth routes
+        assert!(doc["paths"]["/v1/auth/oidc/config"]["get"].is_object());
+        assert!(doc["paths"]["/v1/auth/oidc/start"]["get"].is_object());
+        assert!(doc["paths"]["/v1/auth/oidc/callback"]["get"].is_object());
+        assert!(doc["paths"]["/v1/auth/logout"]["post"].is_object());
+        assert!(doc["paths"]["/v1/auth/me"]["get"].is_object());
+
+        // VFS routes
+        assert!(doc["paths"]["/v1/fs/list"]["get"].is_object());
+        assert!(doc["paths"]["/v1/fs/stat"]["get"].is_object());
+        assert!(doc["paths"]["/v1/fs/mkdir"]["post"].is_object());
+        assert!(doc["paths"]["/v1/fs/move"]["post"].is_object());
+        assert!(doc["paths"]["/v1/fs"]["delete"].is_object());
+        assert!(doc["paths"]["/v1/fs/content"]["put"].is_object());
+        assert!(doc["paths"]["/v1/fs/content"]["get"].is_object());
+        assert!(doc["paths"]["/v1/fs/content"]["head"].is_object());
+        assert!(doc["paths"]["/v1/fs/download-url"]["post"].is_object());
+        assert!(doc["paths"]["/v1/fs/uploads"]["post"].is_object());
+        assert!(doc["paths"]["/v1/fs/uploads/{upload_id}"]["get"].is_object());
+        assert!(doc["paths"]["/v1/fs/uploads/{upload_id}"]["delete"].is_object());
+        assert!(doc["paths"]["/v1/fs/uploads/{upload_id}/complete"]["post"].is_object());
+        assert!(doc["paths"]["/v1/fs/uploads/{upload_id}/abort"]["post"].is_object());
+
+        // API keys
+        assert!(doc["paths"]["/v1/api-keys"]["get"].is_object());
+        assert!(doc["paths"]["/v1/api-keys"]["post"].is_object());
+        assert!(doc["paths"]["/v1/api-keys/{key_id}"]["delete"].is_object());
+
+        // Admin routes
+        assert!(doc["paths"]["/v1/admin/users"]["get"].is_object());
+        assert!(doc["paths"]["/v1/admin/users/{user_id}"]["patch"].is_object());
+        assert!(doc["paths"]["/v1/admin/acls"]["get"].is_object());
+        assert!(doc["paths"]["/v1/admin/acls"]["post"].is_object());
+        assert!(doc["paths"]["/v1/admin/acls/{acl_id}"]["delete"].is_object());
+        assert!(doc["paths"]["/v1/admin/permissions/check"]["get"].is_object());
+        assert!(doc["paths"]["/v1/admin/usage"]["get"].is_object());
+        assert!(doc["paths"]["/v1/admin/audit-logs"]["get"].is_object());
+        assert!(doc["paths"]["/v1/admin/jobs"]["get"].is_object());
+
         assert_eq!(
             doc["paths"]["/v1/admin/usage"]["get"]["x-audience"],
             "internal"
         );
-        assert_eq!(doc["paths"]["/v1/uploads"]["post"]["x-audience"], "public");
+        assert_eq!(doc["paths"]["/v1/fs/list"]["get"]["x-audience"], "public");
+        assert!(doc["components"]["schemas"]["ProblemDetails"].is_object());
+        assert!(doc["components"]["securitySchemes"]["apiKeyAuth"].is_object());
+        assert!(doc["components"]["securitySchemes"]["adminSession"].is_object());
 
-        // Ensure query parameter structs emit `in: query` and `required: false` (not `in: path`).
-        let audit_params = doc["paths"]["/v1/admin/audit-logs"]["get"]["parameters"]
+        // Ensure query parameter structs emit `in: query`
+        let list_params = doc["paths"]["/v1/fs/list"]["get"]["parameters"]
             .as_array()
-            .expect("audit-logs query params");
-        assert!(audit_params
+            .expect("fs/list query params");
+        assert!(list_params
             .iter()
-            .any(|p| p["name"] == "limit" && p["in"] == "query" && p["required"] == false));
-        let files_params = doc["paths"]["/v1/files"]["get"]["parameters"]
-            .as_array()
-            .expect("files query params");
-        assert!(files_params
-            .iter()
-            .any(|p| p["name"] == "bucket_id" && p["in"] == "query" && p["required"] == false));
+            .any(|p| p["name"] == "path" && p["in"] == "query"));
 
         let yaml_resp = app
             .oneshot(
@@ -198,7 +214,8 @@ mod tests {
         let yaml_bytes = yaml_resp.into_body().collect().await.unwrap().to_bytes();
         let yaml_text = std::str::from_utf8(&yaml_bytes).unwrap();
         assert!(yaml_text.contains("openapi: 3.1.0"));
-        assert!(yaml_text.contains("/v1/uploads:"));
+        assert!(yaml_text.contains("/v1/fs/list:"));
+        assert!(!yaml_text.contains("/v1/buckets"));
     }
 
     #[tokio::test]
@@ -228,7 +245,10 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/v1/admin/usage")
-                    .header(header::AUTHORIZATION, "Bearer fapi_live_12345678_01234567890123456789012345678901")
+                    .header(
+                        header::AUTHORIZATION,
+                        "Bearer fapi_live_12345678_01234567890123456789012345678901",
+                    )
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -247,14 +267,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oidc_endpoints_report_disabled_and_remove_password_login() {
+    async fn auth_oidc_endpoints_report_disabled_and_use_new_paths() {
         let app = api_router(test_state());
 
         let cfg_resp = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/v1/admin/auth/oidc/config")
+                    .uri("/v1/auth/oidc/config")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -265,13 +285,13 @@ mod tests {
         let cfg_json: serde_json::Value = serde_json::from_slice(&cfg_body).unwrap();
         assert_eq!(cfg_json["enabled"], false);
         assert_eq!(cfg_json["provider_name"], "SSO");
-        assert_eq!(cfg_json["authorize_url"], "/v1/admin/auth/oidc/start");
+        assert_eq!(cfg_json["authorize_url"], "/v1/auth/oidc/start");
 
         let start_resp = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/v1/admin/auth/oidc/start")
+                    .uri("/v1/auth/oidc/start")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -279,7 +299,7 @@ mod tests {
             .unwrap();
         assert_eq!(start_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-        let login_resp = app
+        let old_login = app
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -290,7 +310,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(login_resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(old_login.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -300,7 +320,6 @@ mod tests {
         let app = download_router(state);
         let id = Uuid::now_v7();
 
-        // 1. Completely unsigned (even with admin cookie & bearer header!)
         let resp = app
             .clone()
             .oneshot(
@@ -321,9 +340,8 @@ mod tests {
             Some(PROBLEM_JSON_CONTENT_TYPE)
         );
 
-        // 2. Tampered signature
         let params = SignedDownloadParams {
-            file_id: id,
+            node_id: id,
             version_id: Some("v1".to_owned()),
             exp: Utc::now().timestamp() + 300,
             disp: ContentDisposition::Inline,
@@ -346,9 +364,8 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-        // 3. Expired signature
         let expired = SignedDownloadParams {
-            file_id: id,
+            node_id: id,
             version_id: Some("v1".to_owned()),
             exp: Utc::now().timestamp() - 60,
             disp: ContentDisposition::Inline,
@@ -370,11 +387,10 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-        // 4. Control-plane routes must NOT exist on :8081
         let resp = app
             .oneshot(
                 Request::builder()
-                    .uri("/v1/buckets")
+                    .uri("/v1/fs/list")
                     .body(Body::empty())
                     .unwrap(),
             )

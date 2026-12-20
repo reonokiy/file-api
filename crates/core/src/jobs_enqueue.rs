@@ -9,21 +9,21 @@ use uuid::Uuid;
 pub const NOTIFY_CHANNEL: &str = "job_available";
 
 /// Well-known job queue names stored in `jobs.queue`.
-pub const JOB_FILE_HARD_DELETE: &str = "file.hard_delete";
+pub const JOB_BLOB_HARD_DELETE: &str = "blob.hard_delete";
 pub const JOB_STAGING_CLEANUP: &str = "staging.cleanup";
 pub const JOB_UPLOAD_CLEANUP_EXPIRED: &str = "upload.cleanup_expired";
-pub const JOB_FILE_EXPIRE_TTL: &str = "file.expire_ttl";
+pub const JOB_NODE_EXPIRE_TTL: &str = "node.expire_ttl";
 pub const JOB_MAINTENANCE_PRUNE: &str = "maintenance.prune";
 
 /// Default maximum retry attempts for newly enqueued jobs.
 pub const DEFAULT_MAX_ATTEMPTS: i32 = 10;
 
-/// Payload for `file.hard_delete` jobs.
+/// Payload for `blob.hard_delete` jobs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileHardDeletePayload {
-    pub file_id: Uuid,
-    pub project_id: Uuid,
-    pub storage_bucket_ref: String,
+pub struct BlobHardDeletePayload {
+    pub node_id: Uuid,
+    pub owner_user_id: Option<Uuid>,
+    pub storage_bucket: String,
     pub object_key: String,
     pub storage_version_id: Option<String>,
     pub size_bytes: i64,
@@ -32,12 +32,12 @@ pub struct FileHardDeletePayload {
 /// Payload for `staging.cleanup` jobs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagingCleanupPayload {
-    pub storage_bucket_ref: String,
+    pub storage_bucket: String,
     pub staging_key: String,
     pub upload_id: Option<Uuid>,
 }
 
-/// Empty payload for periodic sweep jobs (`upload.cleanup_expired`, `file.expire_ttl`, `maintenance.prune`).
+/// Empty payload for periodic sweep jobs (`upload.cleanup_expired`, `node.expire_ttl`, `maintenance.prune`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmptyJobPayload {}
 

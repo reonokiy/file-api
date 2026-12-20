@@ -20,7 +20,7 @@ pub use storage;
 mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
-    use file_api_core::{FileHardDeletePayload, StagingCleanupPayload};
+    use file_api_core::{BlobHardDeletePayload, StagingCleanupPayload};
     use std::time::Duration;
     use uuid::Uuid;
 
@@ -35,8 +35,6 @@ mod tests {
         assert_eq!(calculate_backoff(4, base, max, 0.0), Duration::from_secs(16));
         assert_eq!(calculate_backoff(5, base, max, 0.0), Duration::from_secs(30));
         assert_eq!(calculate_backoff(100, base, max, 1.0), Duration::from_secs(30));
-
-        // Max jitter adds up to 25% of bounded backoff (still capped at max).
         assert_eq!(
             calculate_backoff(2, base, max, 1.0),
             Duration::from_secs(5)
@@ -53,6 +51,10 @@ mod tests {
             "sched:upload.cleanup_expired:2026-12-20T09:42"
         );
         assert_eq!(
+            schedule_idempotency_key("node.expire_ttl", ts),
+            "sched:node.expire_ttl:2026-12-20T09:42"
+        );
+        assert_eq!(
             daily_schedule_idempotency_key("maintenance.prune", ts),
             "sched:maintenance.prune:2026-12-20"
         );
@@ -60,21 +62,21 @@ mod tests {
 
     #[test]
     fn job_payloads_round_trip_json() {
-        let hard_delete = FileHardDeletePayload {
-            file_id: Uuid::now_v7(),
-            project_id: Uuid::now_v7(),
-            storage_bucket_ref: "file-api-dev".to_owned(),
-            object_key: "priv/p/b/2026/12/f".to_owned(),
+        let hard_delete = BlobHardDeletePayload {
+            node_id: Uuid::now_v7(),
+            owner_user_id: Some(Uuid::now_v7()),
+            storage_bucket: "file-api-dev".to_owned(),
+            object_key: "blobs/2026/12/node".to_owned(),
             storage_version_id: Some("v-42".to_owned()),
             size_bytes: 2048,
         };
         let v = serde_json::to_value(&hard_delete).unwrap();
-        let back: FileHardDeletePayload = serde_json::from_value(v).unwrap();
+        let back: BlobHardDeletePayload = serde_json::from_value(v).unwrap();
         assert_eq!(back, hard_delete);
 
         let cleanup = StagingCleanupPayload {
-            storage_bucket_ref: "file-api-dev".to_owned(),
-            staging_key: "staging/p/u".to_owned(),
+            storage_bucket: "file-api-dev".to_owned(),
+            staging_key: "staging/u".to_owned(),
             upload_id: Some(Uuid::now_v7()),
         };
         let v = serde_json::to_value(&cleanup).unwrap();

@@ -1,12 +1,12 @@
-//! Small internal helpers for error mapping, object key layout, and pagination bounds.
+//! Internal helpers for error mapping, object key layout, LIKE escaping, and pagination bounds.
 
-use api_types::{AppError, Visibility};
+use api_types::AppError;
 use chrono::{DateTime, Utc};
 use storage::StorageError;
 use uuid::Uuid;
 
 pub const DEFAULT_PAGE_LIMIT: u32 = 50;
-pub const MAX_PAGE_LIMIT: u32 = 100;
+pub const MAX_PAGE_LIMIT: u32 = 200;
 
 /// Extracts the PostgreSQL SQLSTATE code from a `sqlx::Error`, if present.
 #[must_use]
@@ -54,28 +54,34 @@ pub fn clamp_limit(limit: Option<u32>) -> u32 {
     limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, MAX_PAGE_LIMIT)
 }
 
-/// Builds the staging upload key: `staging/{project_uuid}/{upload_uuid}`.
+/// Builds the staging upload key: `staging/{upload_uuid}`.
 #[must_use]
-pub fn build_staging_key(project_id: Uuid, upload_id: Uuid) -> String {
-    format!("staging/{project_id}/{upload_id}")
+pub fn build_staging_key(upload_id: Uuid) -> String {
+    format!("staging/{upload_id}")
 }
 
-/// Builds the immutable object key: `priv|pub/{project_uuid}/{bucket_uuid}/{yyyy}/{mm}/{file_uuid}`.
+/// Builds the immutable blob key: `blobs/{yyyy}/{mm}/{node_uuid}`.
 #[must_use]
-pub fn build_object_key(
-    visibility: Visibility,
-    project_id: Uuid,
-    bucket_id: Uuid,
-    file_id: Uuid,
-    now: DateTime<Utc>,
-) -> String {
-    let vis = match visibility {
-        Visibility::Private => "priv",
-        Visibility::Public => "pub",
-    };
+pub fn build_blob_key(node_id: Uuid, now: DateTime<Utc>) -> String {
     let year = now.format("%Y");
     let month = now.format("%m");
-    format!("{vis}/{project_id}/{bucket_id}/{year}/{month}/{file_id}")
+    format!("blobs/{year}/{month}/{node_id}")
+}
+
+/// Escapes `%`, `_`, and `\` for PostgreSQL `LIKE ... ESCAPE '\'` prefix matching.
+#[must_use]
+pub fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Safe conversion from non-negative SQL `bigint` to `u64`.

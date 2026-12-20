@@ -1,12 +1,12 @@
-//! Isolated download listener (`:8081`) serving `GET /c/{file_id}` and `HEAD /c/{file_id}`.
+//! Isolated download listener (`:8081`) serving `GET /c/{node_id}` and `HEAD /c/{node_id}`.
 //!
 //! Security boundary:
-//! - NEVER reads or parses Admin Session Cookies or API Keys (`Cookie` / `Authorization`).
+//! - NEVER reads or parses session cookies or API keys (`Cookie` / `Authorization`).
 //! - Verifies HMAC-SHA256 signature constant-time BEFORE querying Postgres or `foyer`.
-//! - Enforces DB readiness + version match before serving from cache.
-//! - Forces `attachment` for active/non-allowlisted MIME types and always sends sandbox CSP headers.
+//! - Enforces DB active status + version match before serving from cache.
+//! - Forces `attachment` for active/non-allowlisted MIME types (SVG/HTML) and sends sandbox CSP headers.
 
-use crate::delivery::{serve_resolved_file, ServeOptions};
+use crate::delivery::{serve_resolved_node, ServeOptions};
 use crate::error::ApiError;
 use crate::extractors::RequestMeta;
 use crate::middleware::{catch_panic_layer, redacted_trace_layer, request_id_middleware};
@@ -35,12 +35,11 @@ struct SignedDownloadQuery {
 }
 
 /// Builds the isolated download listener router (`:8081`).
-///
-/// Only exposes `/c/{file_id}` (`GET` & `HEAD`) and minimal `/health/live`.
+/// Exposes only `/c/{node_id}` (`GET` & `HEAD`) and `/health/live`.
 pub fn download_router(state: AppState) -> Router {
     Router::new()
         .route("/health/live", get(health::live))
-        .route("/c/{file_id}", get(get_signed).head(head_signed))
+        .route("/c/{node_id}", get(get_signed).head(head_signed))
         .layer(redacted_trace_layer())
         .layer(middleware::from_fn(request_id_middleware))
         .layer(catch_panic_layer())
@@ -50,35 +49,35 @@ pub fn download_router(state: AppState) -> Router {
 async fn get_signed(
     State(state): State<AppState>,
     meta: RequestMeta,
-    Path(raw_file_id): Path<String>,
+    Path(raw_node_id): Path<String>,
     Query(query): Query<SignedDownloadQuery>,
     req_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    handle_signed(state, meta, raw_file_id, query, req_headers, false).await
+    handle_signed(state, meta, raw_node_id, query, req_headers, false).await
 }
 
 async fn head_signed(
     State(state): State<AppState>,
     meta: RequestMeta,
-    Path(raw_file_id): Path<String>,
+    Path(raw_node_id): Path<String>,
     Query(query): Query<SignedDownloadQuery>,
     req_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    handle_signed(state, meta, raw_file_id, query, req_headers, true).await
+    handle_signed(state, meta, raw_node_id, query, req_headers, true).await
 }
 
 async fn handle_signed(
     state: AppState,
     meta: RequestMeta,
-    raw_file_id: String,
+    raw_node_id: String,
     query: SignedDownloadQuery,
     req_headers: HeaderMap,
     is_head: bool,
 ) -> Result<Response, ApiError> {
     // Intentionally ignore Cookie and Authorization headers completely.
-    let file_id = Uuid::from_str(&raw_file_id).map_err(|_| {
+    let node_id = Uuid::from_str(&raw_node_id).map_err(|_| {
         ApiError::with_context(
-            AppError::bad_request("invalid file identifier"),
+            AppError::bad_request("invalid node identifier"),
             meta.request_id.clone(),
             Some(meta.instance.clone()),
         )
@@ -91,13 +90,17 @@ async fn handle_signed(
             Some(meta.instance.clone()),
         )
     })?;
-    let sig = query.sig.as_deref().filter(|s| !s.is_empty()).ok_or_else(|| {
-        ApiError::with_context(
-            AppError::unauthorized("missing download signature"),
-            meta.request_id.clone(),
-            Some(meta.instance.clone()),
-        )
-    })?;
+    let sig = query
+        .sig
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::with_context(
+                AppError::unauthorized("missing download signature"),
+                meta.request_id.clone(),
+                Some(meta.instance.clone()),
+            )
+        })?;
     let disp_raw = query.disp.as_deref().ok_or_else(|| {
         ApiError::with_context(
             AppError::unauthorized("missing content disposition parameter"),
@@ -115,14 +118,14 @@ async fn handle_signed(
     let filename = query.filename.unwrap_or_else(|| "download".to_owned());
 
     let params = SignedDownloadParams {
-        file_id,
+        node_id,
         version_id: query.v.clone(),
         exp,
         disp,
         filename: filename.clone(),
     };
 
-    // Constant-time HMAC verification MUST run before any DB or cache access.
+    // Constant-time HMAC verification runs BEFORE any DB or cache access.
     state
         .signer
         .verify(&params, sig, Utc::now().timestamp())
@@ -137,16 +140,15 @@ async fn handle_signed(
             ApiError::with_context(app_err, meta.request_id.clone(), Some(meta.instance.clone()))
         })?;
 
-    // DB AuthZ-before-cache gate: file must exist, be ready, and unexpired.
+    // DB active/unexpired check runs BEFORE cache hit.
     let resolved = state
-        .files
-        .resolve_ready_file_by_signed_id(file_id)
+        .fs
+        .resolve_download_by_signed_id(node_id)
         .await
         .map_err(|e| {
             ApiError::with_context(e, meta.request_id.clone(), Some(meta.instance.clone()))
         })?;
 
-    // Ensure signature's pinned object version matches current file record.
     if resolved.storage_version_id != query.v {
         return Err(ApiError::with_context(
             AppError::Forbidden {
@@ -158,7 +160,7 @@ async fn handle_signed(
         ));
     }
 
-    serve_resolved_file(
+    serve_resolved_node(
         &state,
         &meta,
         resolved,

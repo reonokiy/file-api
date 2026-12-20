@@ -45,8 +45,9 @@ pub fn build_openapi_from_parts(mut api: OpenApi) -> OpenApi {
         .title("file-api")
         .version(env!("CARGO_PKG_VERSION"))
         .description(Some(
-            "Self-hosted object storage gateway with direct Presigned PUT uploads, \
-             hybrid small-file caching, scoped API keys, and RFC 9457 error responses.",
+            "Self-hosted single-bucket Virtual Filesystem (VFS) gateway with directory-based ACLs, \
+             OIDC-only authentication, direct Presigned PUT uploads, hybrid small-file caching, \
+             scoped user API keys, and RFC 9457 error responses.",
         ))
         .build();
 
@@ -57,24 +58,24 @@ pub fn build_openapi_from_parts(mut api: OpenApi) -> OpenApi {
 
     api.tags = Some(vec![
         TagBuilder::new()
-            .name("buckets")
-            .description(Some("Logical bucket CRUD and upload policy configuration"))
+            .name("auth")
+            .description(Some("OIDC-only authentication and active user session endpoints"))
+            .build(),
+        TagBuilder::new()
+            .name("fs")
+            .description(Some("Virtual filesystem directory, node, content, and download operations"))
             .build(),
         TagBuilder::new()
             .name("uploads")
             .description(Some("Direct Presigned PUT upload sessions via staging/"))
             .build(),
         TagBuilder::new()
-            .name("files")
-            .description(Some("File metadata, proxy uploads, async deletion, and downloads"))
-            .build(),
-        TagBuilder::new()
             .name("api-keys")
-            .description(Some("Scoped machine API key management"))
+            .description(Some("User-owned API key management"))
             .build(),
         TagBuilder::new()
             .name("admin")
-            .description(Some("Internal admin console endpoints (session cookie + CSRF only)"))
+            .description(Some("Admin-only user, directory ACL, usage, audit, and job endpoints"))
             .build(),
     ]);
 
@@ -85,7 +86,7 @@ pub fn build_openapi_from_parts(mut api: OpenApi) -> OpenApi {
             HttpBuilder::new()
                 .scheme(HttpAuthScheme::Bearer)
                 .bearer_format("fapi_{live|test}_{prefix}_{secret}")
-                .description(Some("Scoped project API key passed via Authorization: Bearer"))
+                .description(Some("User-owned API key passed via Authorization: Bearer"))
                 .build(),
         ),
     );
@@ -93,19 +94,19 @@ pub fn build_openapi_from_parts(mut api: OpenApi) -> OpenApi {
         "adminSession",
         SecurityScheme::ApiKey(ApiKey::Cookie(ApiKeyValue::with_description(
             crate::state::SESSION_COOKIE_NAME,
-            "HttpOnly admin console session cookie (mutating requests require X-CSRF-Token)",
+            "HttpOnly session cookie (mutating requests require X-CSRF-Token)",
         ))),
     );
 
-    // Ensure RFC 9457 ProblemDetails and FieldError schemas are always present.
-    components.schemas.entry("ProblemDetails".to_owned()).or_insert_with(|| {
-        <api_types::ProblemDetails as utoipa::PartialSchema>::schema()
-    });
-    components.schemas.entry("FieldError".to_owned()).or_insert_with(|| {
-        <api_types::FieldError as utoipa::PartialSchema>::schema()
-    });
+    components
+        .schemas
+        .entry("ProblemDetails".to_owned())
+        .or_insert_with(<api_types::ProblemDetails as utoipa::PartialSchema>::schema);
+    components
+        .schemas
+        .entry("FieldError".to_owned())
+        .or_insert_with(<api_types::FieldError as utoipa::PartialSchema>::schema);
 
-    // Stamp `x-audience` on every operation (`internal` for /v1/admin/*, `public` otherwise).
     for (path, item) in &mut api.paths.paths {
         let audience = if path.starts_with("/v1/admin/") {
             "internal"

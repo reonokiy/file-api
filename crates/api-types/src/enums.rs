@@ -57,50 +57,120 @@ macro_rules! define_string_enum {
 }
 
 define_string_enum!(
-    /// Lifecycle status of a logical file record.
-    pub enum FileStatus {
-        Pending => "pending",
-        Ready => "ready",
+    /// System-wide user role.
+    pub enum Role {
+        Admin => "admin",
+        Member => "member",
+    }
+);
+
+impl Role {
+    #[must_use]
+    pub const fn is_admin(self) -> bool {
+        matches!(self, Self::Admin)
+    }
+
+    #[must_use]
+    pub const fn at_least(self, required: Self) -> bool {
+        self.rank() >= required.rank()
+    }
+
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Member => 1,
+            Self::Admin => 2,
+        }
+    }
+}
+
+define_string_enum!(
+    /// Directory-level permission evaluated for VFS paths and API keys.
+    pub enum Permission {
+        None => "none",
+        Read => "read",
+        Write => "write",
+    }
+);
+
+impl Permission {
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Read => 1,
+            Self::Write => 2,
+        }
+    }
+
+    /// Returns true if this permission grants at least `required`.
+    #[must_use]
+    pub const fn allows(self, required: Self) -> bool {
+        self.rank() >= required.rank()
+    }
+
+    /// Returns the stricter (minimum) of two permissions.
+    #[must_use]
+    pub const fn min(self, other: Self) -> Self {
+        if self.rank() <= other.rank() {
+            self
+        } else {
+            other
+        }
+    }
+
+    #[must_use]
+    pub const fn can_read(self) -> bool {
+        self.allows(Self::Read)
+    }
+
+    #[must_use]
+    pub const fn can_write(self) -> bool {
+        self.allows(Self::Write)
+    }
+}
+
+define_string_enum!(
+    /// Subject target kind for a directory ACL rule.
+    pub enum AclSubjectType {
+        Role => "role",
+        User => "user",
+    }
+);
+
+define_string_enum!(
+    /// Virtual filesystem node kind.
+    pub enum NodeKind {
+        Dir => "dir",
+        File => "file",
+    }
+);
+
+define_string_enum!(
+    /// Lifecycle status of a virtual filesystem node.
+    pub enum NodeStatus {
+        Active => "active",
         Deleting => "deleting",
         Deleted => "deleted",
     }
 );
 
 define_string_enum!(
-    /// Unified reason why a file left active storage or never reached `ready`.
+    /// Reason a VFS node left active storage.
     pub enum DeletionReason {
         UserDeleted => "user_deleted",
+        Overwritten => "overwritten",
         Expired => "expired",
-        UploadAborted => "upload_aborted",
-        UploadExpired => "upload_expired",
         PolicyViolation => "policy_violation",
         QuotaMismatch => "quota_mismatch",
     }
 );
 
 define_string_enum!(
-    /// Provenance of a file's SHA-256 checksum value.
+    /// Provenance of a file node's SHA-256 checksum value.
     pub enum ChecksumSource {
         ClientDeclared => "client_declared",
         VerifiedAsync => "verified_async",
         VerifiedProxy => "verified_proxy",
-    }
-);
-
-define_string_enum!(
-    /// Access visibility mode for a logical bucket.
-    pub enum Visibility {
-        Private => "private",
-        Public => "public",
-    }
-);
-
-define_string_enum!(
-    /// Upload ingestion strategy for an upload session.
-    pub enum UploadMode {
-        Single => "single",
-        Multipart => "multipart",
-        Proxy => "proxy",
     }
 );
 
@@ -124,39 +194,20 @@ define_string_enum!(
 );
 
 define_string_enum!(
-    /// Project membership RBAC role.
-    pub enum Role {
-        Owner => "owner",
-        Admin => "admin",
-        Developer => "developer",
-        Viewer => "viewer",
-    }
-);
-
-impl Role {
-    /// Returns true if this role satisfies at least `required` privilege level.
-    #[must_use]
-    pub const fn at_least(self, required: Self) -> bool {
-        self.rank() >= required.rank()
-    }
-
-    const fn rank(self) -> u8 {
-        match self {
-            Self::Viewer => 1,
-            Self::Developer => 2,
-            Self::Admin => 3,
-            Self::Owner => 4,
-        }
-    }
-}
-
-define_string_enum!(
-    /// Principal category recorded in audit logs and resource ownership fields.
+    /// Principal category recorded in audit logs.
     pub enum ActorType {
         User => "user",
         ApiKey => "api_key",
-        ClientToken => "client_token",
         System => "system",
+    }
+);
+
+define_string_enum!(
+    /// Outcome recorded in audit logs.
+    pub enum AuditOutcome {
+        Success => "success",
+        Denied => "denied",
+        Error => "error",
     }
 );
 

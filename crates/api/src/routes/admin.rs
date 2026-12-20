@@ -1,41 +1,46 @@
-//! Admin-only control-plane endpoints (OIDC-only login -> `adminSession` cookie + CSRF).
-//! Machine API keys are strictly rejected on all `/v1/admin/*` routes.
+//! Admin-only control-plane endpoints (`/v1/admin/*`).
+//! Strictly requires a human session with `Role::Admin`; API keys and members receive `403`.
 
 use crate::error::ApiError;
-use crate::extractors::{AdminSessionAuth, AdminSessionCsrfAuth, AppQuery, RequestMeta};
-use crate::state::{AppState, OIDC_BIND_COOKIE_NAME, SESSION_COOKIE_NAME};
+use crate::extractors::{
+    AdminSessionAuth, AdminSessionCsrfAuth, AppJson, AppPath, AppQuery, RequestMeta,
+};
+use crate::state::AppState;
 use api_types::{
-    ActorType, AdminLogoutResponse, AdminMeResponse, AdminUsageResponse, AppError, AuditLogDto,
-    JobDto, JobStatus, OidcConfigResponse, PageResponse, ProblemDetails,
+    AclId, AdminUsageResponse, AppError, AuditLogDto, AuditOutcome, CreateDirectoryAclRequest,
+    DirectoryAclDto, JobDto, JobStatus, PageResponse, PatchUserRequest, PermissionCheckResponse,
+    ProblemDetails, UserDto, UserId,
 };
 use axum::extract::State;
-use axum::http::header::{LOCATION, SET_COOKIE};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
 use axum::Json;
-use axum_extra::extract::CookieJar;
-use chrono::Utc;
 use file_api_core::{AuditEntry, AuthContext};
+use http::StatusCode;
 use serde::Deserialize;
 use std::str::FromStr;
 use utoipa::IntoParams;
 use uuid::Uuid;
 
-/// Flat query parameters for `GET /v1/admin/auth/oidc/start`.
+/// Flat query parameters for `GET /v1/admin/users`.
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
-pub struct OidcStartQuery {
-    pub redirect: Option<String>,
+pub struct ListUsersQuery {
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
 }
 
-/// Flat query parameters for `GET /v1/admin/auth/oidc/callback`.
+/// Flat query parameters for `GET /v1/admin/acls`.
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
-pub struct OidcCallbackQuery {
-    pub code: Option<String>,
-    pub state: Option<String>,
-    pub error: Option<String>,
-    pub error_description: Option<String>,
+pub struct ListAclsQuery {
+    pub path_prefix: Option<String>,
+}
+
+/// Flat query parameters for `GET /v1/admin/permissions/check`.
+#[derive(Debug, Clone, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct PermissionCheckQuery {
+    pub user_id: UserId,
+    pub path: String,
 }
 
 /// Flat query parameters for `GET /v1/admin/audit-logs`.
@@ -46,6 +51,7 @@ pub struct AuditLogsQuery {
     pub cursor: Option<String>,
     pub resource_type: Option<String>,
     pub resource_id: Option<String>,
+    pub resource_path: Option<String>,
 }
 
 /// Flat query parameters for `GET /v1/admin/jobs`.
@@ -58,261 +64,264 @@ pub struct JobsQuery {
     pub cursor: Option<String>,
 }
 
-/// Return public OIDC login button metadata (whether enabled, provider name, authorize URL).
+/// List all users with quota utilization (admin only).
 #[utoipa::path(
     get,
-    path = "/v1/admin/auth/oidc/config",
-    operation_id = "adminOidcConfig",
+    path = "/v1/admin/users",
+    operation_id = "adminListUsers",
     tag = "admin",
-    responses(
-        (status = 200, description = "OIDC login configuration", body = OidcConfigResponse)
-    )
-)]
-pub async fn oidc_config(State(state): State<AppState>) -> Json<OidcConfigResponse> {
-    Json(state.oidc.config_response())
-}
-
-/// Begin OIDC Authorization Code + PKCE (`S256`) login and redirect the browser to the IdP.
-#[utoipa::path(
-    get,
-    path = "/v1/admin/auth/oidc/start",
-    operation_id = "adminOidcStart",
-    tag = "admin",
-    params(OidcStartQuery),
-    responses(
-        (status = 302, description = "Redirect to OIDC identity provider"),
-        (status = 502, description = "Upstream IdP discovery error", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "OIDC not configured", body = ProblemDetails, content_type = "application/problem+json")
-    )
-)]
-pub async fn oidc_start(
-    State(state): State<AppState>,
-    meta: RequestMeta,
-    AppQuery(query): AppQuery<OidcStartQuery>,
-) -> Result<Response, ApiError> {
-    let started = state
-        .oidc
-        .start_login(query.redirect.as_deref())
-        .await
-        .map_err(|err| ApiError::with_context(err, meta.request_id, Some(meta.instance)))?;
-
-    let mut headers = HeaderMap::new();
-    let bind_cookie = format_oidc_bind_cookie(
-        &started.browser_binding,
-        started.max_age_secs,
-        state.config.cookie_secure,
-    );
-    if let Ok(val) = HeaderValue::from_str(&bind_cookie) {
-        headers.append(SET_COOKIE, val);
-    }
-    if let Ok(loc) = HeaderValue::from_str(&started.authorization_url) {
-        headers.insert(LOCATION, loc);
-    }
-
-    Ok((StatusCode::FOUND, headers).into_response())
-}
-
-/// Complete the OIDC Authorization Code callback, issue an HttpOnly session cookie, and redirect back to Admin UI.
-#[utoipa::path(
-    get,
-    path = "/v1/admin/auth/oidc/callback",
-    operation_id = "adminOidcCallback",
-    tag = "admin",
-    params(OidcCallbackQuery),
-    responses(
-        (status = 302, description = "Redirect back to Admin UI (success or ?error=<code>)")
-    )
-)]
-pub async fn oidc_callback(
-    State(state): State<AppState>,
-    meta: RequestMeta,
-    request_headers: HeaderMap,
-    AppQuery(query): AppQuery<OidcCallbackQuery>,
-) -> Response {
-    let clear_bind = format_oidc_bind_cookie("", 0, state.config.cookie_secure);
-    let admin_base = state.config.public_admin_base_url.trim_end_matches('/');
-
-    if let Some(idp_error) = query.error.as_deref().filter(|s| !s.is_empty()) {
-        tracing::warn!(idp_error, "OIDC IdP returned error on callback");
-        return redirect_with_cookies(
-            &format!("{admin_base}/login?error=idp_error"),
-            &[clear_bind],
-        );
-    }
-
-    let jar = CookieJar::from_headers(&request_headers);
-    let browser_binding = jar.get(OIDC_BIND_COOKIE_NAME).map(|c| c.value().to_owned());
-
-    let code = query.code.as_deref().unwrap_or("");
-    let state_param = query.state.as_deref().unwrap_or("");
-
-    match state
-        .oidc
-        .complete_callback(
-            code,
-            state_param,
-            browser_binding.as_deref(),
-            meta.ip.as_deref(),
-            meta.user_agent.as_deref(),
-        )
-        .await
-    {
-        Ok(res) => {
-            let max_age_secs = (res.expires_at - Utc::now()).num_seconds().max(0);
-            let session_cookie =
-                format_session_cookie(&res.session_token, max_age_secs, state.config.cookie_secure);
-
-            let _ = state
-                .audit
-                .record(AuditEntry {
-                    project_id: Some(res.me.project_id.as_uuid()),
-                    actor_type: ActorType::User,
-                    actor_id: Some(res.me.user_id.as_uuid()),
-                    action: "admin.login".to_owned(),
-                    resource_type: "session".to_owned(),
-                    resource_id: None,
-                    request_id: meta.request_id,
-                    ip: meta.ip,
-                    user_agent: meta.user_agent,
-                    diff: Some(serde_json::json!({
-                        "method": "oidc",
-                        "issuer": res.issuer,
-                        "subject": res.subject,
-                    })),
-                })
-                .await;
-
-            redirect_with_cookies(
-                &format!("{admin_base}{}", res.redirect_to),
-                &[clear_bind, session_cookie],
-            )
-        }
-        Err(err) => {
-            let error_code = match &err {
-                AppError::Forbidden { .. } => {
-                    let _ = state
-                        .audit
-                        .record(AuditEntry {
-                            project_id: None,
-                            actor_type: ActorType::System,
-                            actor_id: None,
-                            action: "admin.login_denied".to_owned(),
-                            resource_type: "session".to_owned(),
-                            resource_id: None,
-                            request_id: meta.request_id,
-                            ip: meta.ip,
-                            user_agent: meta.user_agent,
-                            diff: Some(serde_json::json!({
-                                "method": "oidc",
-                                "reason": err.error_code(),
-                            })),
-                        })
-                        .await;
-                    "access_denied"
-                }
-                AppError::Unauthorized { message }
-                    if message.contains("invalid_oidc_state")
-                        || message.contains("invalid_oidc_binding") =>
-                {
-                    "invalid_state"
-                }
-                _ => "auth_failed",
-            };
-            tracing::warn!(error_code, error = %err, "OIDC callback failed");
-            redirect_with_cookies(
-                &format!("{admin_base}/login?error={error_code}"),
-                &[clear_bind],
-            )
-        }
-    }
-}
-
-/// Revoke the active admin session, clear the session cookie, and optionally return the IdP end-session URL.
-#[utoipa::path(
-    post,
-    path = "/v1/admin/auth/logout",
-    operation_id = "adminLogout",
-    tag = "admin",
+    params(ListUsersQuery),
     security(("adminSession" = [])),
     responses(
-        (status = 200, description = "Logged out", body = AdminLogoutResponse),
+        (status = 200, description = "Paginated users", body = PageResponse<UserDto>),
         (status = 401, description = "Unauthorized", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "Invalid CSRF token or API key rejected", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 403, description = "Admin session required", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
-pub async fn logout(
+pub async fn list_users(
+    State(state): State<AppState>,
+    AdminSessionAuth(principal): AdminSessionAuth,
+    meta: RequestMeta,
+    AppQuery(query): AppQuery<ListUsersQuery>,
+) -> Result<Json<PageResponse<UserDto>>, ApiError> {
+    let ctx = AuthContext::Session(principal);
+    let page = state
+        .users
+        .list(&ctx, query.limit, query.cursor.as_deref())
+        .await
+        .map_err(|e| ApiError::with_context(e, meta.request_id, Some(meta.instance)))?;
+    Ok(Json(page))
+}
+
+/// Update a user's display name, role, active state, or quota bytes (admin only).
+#[utoipa::path(
+    patch,
+    path = "/v1/admin/users/{user_id}",
+    operation_id = "adminPatchUser",
+    tag = "admin",
+    params(("user_id" = UserId, Path, description = "Prefixed user identifier")),
+    request_body = PatchUserRequest,
+    security(("adminSession" = [])),
+    responses(
+        (status = 200, description = "Updated user", body = UserDto),
+        (status = 400, description = "Invalid input", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "Admin session + CSRF required", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 404, description = "User not found", body = ProblemDetails, content_type = "application/problem+json")
+    )
+)]
+pub async fn patch_user(
     State(state): State<AppState>,
     AdminSessionCsrfAuth(principal): AdminSessionCsrfAuth,
     meta: RequestMeta,
-    request_headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    let jar = CookieJar::from_headers(&request_headers);
-    if let Some(cookie) = jar.get(SESSION_COOKIE_NAME) {
-        let _ = state.auth.logout(cookie.value()).await;
-    }
+    AppPath(user_id): AppPath<UserId>,
+    AppJson(req): AppJson<PatchUserRequest>,
+) -> Result<Json<UserDto>, ApiError> {
+    let ctx = AuthContext::Session(principal);
+    let dto = state
+        .users
+        .patch(&ctx, user_id, req)
+        .await
+        .map_err(|e| ApiError::with_context(e, meta.request_id.clone(), Some(meta.instance.clone())))?;
 
     let _ = state
         .audit
         .record(AuditEntry {
-            project_id: Some(principal.project_id),
-            actor_type: ActorType::User,
-            actor_id: Some(principal.user_id),
-            action: "admin.logout".to_owned(),
-            resource_type: "session".to_owned(),
-            resource_id: Some(principal.session_id),
+            actor_type: ctx.actor_type(),
+            actor_id: Some(ctx.actor_id()),
+            action: "admin.user.update".to_owned(),
+            resource_type: "user".to_owned(),
+            resource_id: Some(dto.id.as_uuid()),
+            resource_path: Some(dto.home_path.clone()),
+            outcome: AuditOutcome::Success,
+            metadata: Some(serde_json::json!({
+                "role": dto.role,
+                "is_active": dto.is_active,
+                "quota_bytes": dto.quota_bytes,
+            })),
             request_id: meta.request_id,
             ip: meta.ip,
             user_agent: meta.user_agent,
-            diff: None,
         })
         .await;
 
-    let post_logout = format!(
-        "{}/login",
-        state.config.public_admin_base_url.trim_end_matches('/')
-    );
-    let end_session_url = state.oidc.end_session_url(&post_logout).await;
-    let clear_val = format_session_cookie("", 0, state.config.cookie_secure);
-
-    let mut headers = HeaderMap::new();
-    if let Ok(val) = HeaderValue::from_str(&clear_val) {
-        headers.insert(SET_COOKIE, val);
-    }
-
-    Ok((StatusCode::OK, headers, Json(AdminLogoutResponse { end_session_url })).into_response())
+    Ok(Json(dto))
 }
 
-/// Return the currently authenticated admin user, active project, role, and CSRF token.
+/// List directory ACL rules (admin only).
 #[utoipa::path(
     get,
-    path = "/v1/admin/me",
-    operation_id = "adminMe",
+    path = "/v1/admin/acls",
+    operation_id = "adminListAcls",
     tag = "admin",
+    params(ListAclsQuery),
     security(("adminSession" = [])),
     responses(
-        (status = 200, description = "Current admin session", body = AdminMeResponse),
+        (status = 200, description = "Directory ACL rules", body = Vec<DirectoryAclDto>),
+        (status = 400, description = "Invalid path_prefix", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "Unauthorized", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "API keys rejected", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 403, description = "Admin session required", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
-pub async fn me(
+pub async fn list_acls(
     State(state): State<AppState>,
     AdminSessionAuth(principal): AdminSessionAuth,
-) -> Json<AdminMeResponse> {
-    Json(state.auth.me(&principal))
+    meta: RequestMeta,
+    AppQuery(query): AppQuery<ListAclsQuery>,
+) -> Result<Json<Vec<DirectoryAclDto>>, ApiError> {
+    let ctx = AuthContext::Session(principal);
+    let rules = state
+        .acls
+        .list(&ctx, query.path_prefix.as_deref())
+        .await
+        .map_err(|e| ApiError::with_context(e, meta.request_id, Some(meta.instance)))?;
+    Ok(Json(rules))
 }
 
-/// Return project quota utilization, cache statistics, bucket count, and active API key count.
+/// Create or update (upsert) a directory ACL rule (admin only).
+#[utoipa::path(
+    post,
+    path = "/v1/admin/acls",
+    operation_id = "adminCreateAcl",
+    tag = "admin",
+    request_body = CreateDirectoryAclRequest,
+    security(("adminSession" = [])),
+    responses(
+        (status = 201, description = "ACL rule created or updated", body = DirectoryAclDto),
+        (status = 400, description = "Invalid rule", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "Admin session + CSRF required", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 404, description = "Target user not found", body = ProblemDetails, content_type = "application/problem+json")
+    )
+)]
+pub async fn create_acl(
+    State(state): State<AppState>,
+    AdminSessionCsrfAuth(principal): AdminSessionCsrfAuth,
+    meta: RequestMeta,
+    AppJson(req): AppJson<CreateDirectoryAclRequest>,
+) -> Result<(StatusCode, Json<DirectoryAclDto>), ApiError> {
+    let ctx = AuthContext::Session(principal);
+    let dto = state
+        .acls
+        .create(&ctx, req)
+        .await
+        .map_err(|e| ApiError::with_context(e, meta.request_id.clone(), Some(meta.instance.clone())))?;
+
+    let _ = state
+        .audit
+        .record(AuditEntry {
+            actor_type: ctx.actor_type(),
+            actor_id: Some(ctx.actor_id()),
+            action: "admin.acl.upsert".to_owned(),
+            resource_type: "acl".to_owned(),
+            resource_id: Some(dto.id.as_uuid()),
+            resource_path: Some(dto.path_prefix.clone()),
+            outcome: AuditOutcome::Success,
+            metadata: Some(serde_json::json!({
+                "subject_type": dto.subject_type,
+                "subject_role": dto.subject_role,
+                "subject_user_id": dto.subject_user_id,
+                "permission": dto.permission,
+            })),
+            request_id: meta.request_id,
+            ip: meta.ip,
+            user_agent: meta.user_agent,
+        })
+        .await;
+
+    Ok((StatusCode::CREATED, Json(dto)))
+}
+
+/// Delete a directory ACL rule (admin only).
+#[utoipa::path(
+    delete,
+    path = "/v1/admin/acls/{acl_id}",
+    operation_id = "adminDeleteAcl",
+    tag = "admin",
+    params(("acl_id" = AclId, Path, description = "Prefixed ACL rule identifier")),
+    security(("adminSession" = [])),
+    responses(
+        (status = 204, description = "ACL rule deleted"),
+        (status = 401, description = "Unauthorized", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "Admin session + CSRF required", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 404, description = "ACL rule not found", body = ProblemDetails, content_type = "application/problem+json")
+    )
+)]
+pub async fn delete_acl(
+    State(state): State<AppState>,
+    AdminSessionCsrfAuth(principal): AdminSessionCsrfAuth,
+    meta: RequestMeta,
+    AppPath(acl_id): AppPath<AclId>,
+) -> Result<StatusCode, ApiError> {
+    let ctx = AuthContext::Session(principal);
+    let dto = state
+        .acls
+        .delete(&ctx, acl_id)
+        .await
+        .map_err(|e| ApiError::with_context(e, meta.request_id.clone(), Some(meta.instance.clone())))?;
+
+    let _ = state
+        .audit
+        .record(AuditEntry {
+            actor_type: ctx.actor_type(),
+            actor_id: Some(ctx.actor_id()),
+            action: "admin.acl.delete".to_owned(),
+            resource_type: "acl".to_owned(),
+            resource_id: Some(dto.id.as_uuid()),
+            resource_path: Some(dto.path_prefix),
+            outcome: AuditOutcome::Success,
+            metadata: None,
+            request_id: meta.request_id,
+            ip: meta.ip,
+            user_agent: meta.user_agent,
+        })
+        .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Explain the effective permission a target user has on a given VFS path (admin only).
+#[utoipa::path(
+    get,
+    path = "/v1/admin/permissions/check",
+    operation_id = "adminCheckPermission",
+    tag = "admin",
+    params(PermissionCheckQuery),
+    security(("adminSession" = [])),
+    responses(
+        (status = 200, description = "Effective permission evaluation", body = PermissionCheckResponse),
+        (status = 400, description = "Invalid path or user_id", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Unauthorized", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "Admin session required", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 404, description = "User not found", body = ProblemDetails, content_type = "application/problem+json")
+    )
+)]
+pub async fn check_permission(
+    State(state): State<AppState>,
+    AdminSessionAuth(principal): AdminSessionAuth,
+    meta: RequestMeta,
+    AppQuery(query): AppQuery<PermissionCheckQuery>,
+) -> Result<Json<PermissionCheckResponse>, ApiError> {
+    let ctx = AuthContext::Session(principal);
+    let resp = state
+        .acls
+        .check(&ctx, query.user_id, &query.path)
+        .await
+        .map_err(|e| ApiError::with_context(e, meta.request_id, Some(meta.instance)))?;
+    Ok(Json(resp))
+}
+
+/// Return system quota utilization, cache statistics, and entity counts (admin only).
 #[utoipa::path(
     get,
     path = "/v1/admin/usage",
-    operation_id = "getAdminUsage",
+    operation_id = "adminUsage",
     tag = "admin",
     security(("adminSession" = [])),
     responses(
-        (status = 200, description = "Project usage and cache stats", body = AdminUsageResponse),
+        (status = 200, description = "System usage and cache stats", body = AdminUsageResponse),
         (status = 401, description = "Unauthorized", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "API keys rejected", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 403, description = "Admin session required", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 pub async fn usage(
@@ -320,18 +329,20 @@ pub async fn usage(
     AdminSessionAuth(principal): AdminSessionAuth,
     meta: RequestMeta,
 ) -> Result<Json<AdminUsageResponse>, ApiError> {
-    let ctx = AuthContext::AdminSession(principal);
-    let data = state.admin.usage(&ctx).await.map_err(|err| {
-        ApiError::with_context(err, meta.request_id, Some(meta.instance))
-    })?;
+    let ctx = AuthContext::Session(principal);
+    let data = state
+        .admin
+        .usage(&ctx)
+        .await
+        .map_err(|e| ApiError::with_context(e, meta.request_id, Some(meta.instance)))?;
     Ok(Json(data))
 }
 
-/// List project audit logs using cursor pagination (admin session only).
+/// List audit logs using cursor pagination (admin only).
 #[utoipa::path(
     get,
     path = "/v1/admin/audit-logs",
-    operation_id = "listAuditLogs",
+    operation_id = "adminListAuditLogs",
     tag = "admin",
     params(AuditLogsQuery),
     security(("adminSession" = [])),
@@ -339,7 +350,7 @@ pub async fn usage(
         (status = 200, description = "Audit log page", body = PageResponse<AuditLogDto>),
         (status = 400, description = "Invalid query", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "Unauthorized", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "API keys rejected", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 403, description = "Admin session required", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 pub async fn list_audit_logs(
@@ -359,7 +370,7 @@ pub async fn list_audit_logs(
         _ => None,
     };
 
-    let ctx = AuthContext::AdminSession(principal);
+    let ctx = AuthContext::Session(principal);
     let page = state
         .audit
         .list(
@@ -368,17 +379,18 @@ pub async fn list_audit_logs(
             query.cursor.as_deref(),
             query.resource_type.as_deref().filter(|s| !s.is_empty()),
             resource_id,
+            query.resource_path.as_deref().filter(|s| !s.is_empty()),
         )
         .await
-        .map_err(|err| ApiError::with_context(err, meta.request_id, Some(meta.instance)))?;
+        .map_err(|e| ApiError::with_context(e, meta.request_id, Some(meta.instance)))?;
     Ok(Json(page))
 }
 
-/// List background worker jobs using cursor pagination (admin session only).
+/// List background worker jobs using cursor pagination (admin only).
 #[utoipa::path(
     get,
     path = "/v1/admin/jobs",
-    operation_id = "listJobs",
+    operation_id = "adminListJobs",
     tag = "admin",
     params(JobsQuery),
     security(("adminSession" = [])),
@@ -386,7 +398,7 @@ pub async fn list_audit_logs(
         (status = 200, description = "Background job page", body = PageResponse<JobDto>),
         (status = 400, description = "Invalid query", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "Unauthorized", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "API keys rejected", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 403, description = "Admin session required", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 pub async fn list_jobs(
@@ -395,7 +407,7 @@ pub async fn list_jobs(
     meta: RequestMeta,
     AppQuery(query): AppQuery<JobsQuery>,
 ) -> Result<Json<PageResponse<JobDto>>, ApiError> {
-    let ctx = AuthContext::AdminSession(principal);
+    let ctx = AuthContext::Session(principal);
     let page = state
         .admin
         .list_jobs(
@@ -406,33 +418,6 @@ pub async fn list_jobs(
             query.cursor.as_deref(),
         )
         .await
-        .map_err(|err| ApiError::with_context(err, meta.request_id, Some(meta.instance)))?;
+        .map_err(|e| ApiError::with_context(e, meta.request_id, Some(meta.instance)))?;
     Ok(Json(page))
-}
-
-fn format_session_cookie(token: &str, max_age_secs: i64, secure: bool) -> String {
-    let secure_attr = if secure { "; Secure" } else { "" };
-    format!(
-        "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}{secure_attr}"
-    )
-}
-
-fn format_oidc_bind_cookie(token: &str, max_age_secs: i64, secure: bool) -> String {
-    let secure_attr = if secure { "; Secure" } else { "" };
-    format!(
-        "{OIDC_BIND_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/v1/admin/auth/oidc; Max-Age={max_age_secs}{secure_attr}"
-    )
-}
-
-fn redirect_with_cookies(location: &str, cookies: &[String]) -> Response {
-    let mut headers = HeaderMap::new();
-    for cookie in cookies {
-        if let Ok(val) = HeaderValue::from_str(cookie) {
-            headers.append(SET_COOKIE, val);
-        }
-    }
-    if let Ok(loc) = HeaderValue::from_str(location) {
-        headers.insert(LOCATION, loc);
-    }
-    (StatusCode::FOUND, headers).into_response()
 }

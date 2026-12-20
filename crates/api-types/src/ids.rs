@@ -82,7 +82,13 @@ macro_rules! define_prefixed_id {
 
         impl fmt::Debug for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "{}({}{})", stringify!($name), Self::PREFIX, self.0.hyphenated())
+                write!(
+                    f,
+                    "{}({}{})",
+                    stringify!($name),
+                    Self::PREFIX,
+                    self.0.hyphenated()
+                )
             }
         }
 
@@ -126,12 +132,6 @@ macro_rules! define_prefixed_id {
 }
 
 define_prefixed_id!(
-    ProjectId,
-    "proj_",
-    "proj_01950f4c-8d2a-7c3b-9e1f-2a3b4c5d6e7f",
-    "Prefixed project identifier (`proj_<uuidv7>`)."
-);
-define_prefixed_id!(
     UserId,
     "usr_",
     "usr_01950f4c-8d2a-7c3b-9e1f-2a3b4c5d6e7f",
@@ -144,22 +144,22 @@ define_prefixed_id!(
     "Prefixed API key identifier (`key_<uuidv7>`)."
 );
 define_prefixed_id!(
-    BucketId,
-    "bkt_",
-    "bkt_01950f4c-8d2a-7c3b-9e1f-2a3b4c5d6e7f",
-    "Prefixed logical bucket identifier (`bkt_<uuidv7>`)."
-);
-define_prefixed_id!(
-    FileId,
-    "file_",
-    "file_01950f4c-8d2a-7c3b-9e1f-2a3b4c5d6e7f",
-    "Prefixed file identifier (`file_<uuidv7>`)."
+    NodeId,
+    "node_",
+    "node_01950f4c-8d2a-7c3b-9e1f-2a3b4c5d6e7f",
+    "Prefixed virtual filesystem node identifier (`node_<uuidv7>`)."
 );
 define_prefixed_id!(
     UploadId,
     "upl_",
     "upl_01950f4c-8d2a-7c3b-9e1f-2a3b4c5d6e7f",
     "Prefixed upload session identifier (`upl_<uuidv7>`)."
+);
+define_prefixed_id!(
+    AclId,
+    "acl_",
+    "acl_01950f4c-8d2a-7c3b-9e1f-2a3b4c5d6e7f",
+    "Prefixed directory ACL rule identifier (`acl_<uuidv7>`)."
 );
 define_prefixed_id!(
     RequestId,

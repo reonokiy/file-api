@@ -36,7 +36,7 @@ enum Command {
     Worker,
     /// Apply pending database migrations and exit.
     Migrate,
-    /// Idempotently seed default project, quota row, owner admin user, and default bucket.
+    /// Idempotently seed system directories (`/`, `/shared`, `/users`), quota row, and admin users.
     Seed,
     /// Export OpenAPI 3.1 YAML specification without requiring Postgres or object storage.
     ExportOpenapi {
@@ -69,9 +69,7 @@ async fn main() -> Result<()> {
                 .await
                 .context("seed default records")?;
             tracing::info!(
-                project_id = %result.project_id,
-                user_count = result.user_ids.len(),
-                bucket_id = ?result.bucket_id,
+                admin_user_count = result.admin_user_ids.len(),
                 "seed completed"
             );
             pool.close().await;
@@ -122,9 +120,7 @@ async fn serve() -> Result<()> {
             .await
             .context("seed defaults on boot")?;
         tracing::info!(
-            project_id = %seeded.project_id,
-            user_count = seeded.user_ids.len(),
-            bucket_id = ?seeded.bucket_id,
+            admin_user_count = seeded.admin_user_ids.len(),
             "bootstrap seed ensured"
         );
     }

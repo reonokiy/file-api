@@ -1,10 +1,9 @@
-//! Cryptographic primitives, key/token formats, path normalization, MIME safety,
-//! RFC 5987 Content-Disposition building, download URL signing, ETag, and cursor helpers.
+//! Cryptographic primitives, key/token formats, VFS path normalization, handle derivation,
+//! MIME safety, RFC 5987 Content-Disposition building, download URL signing, ETag, and cursor helpers.
 
 use api_types::{decode_cursor, encode_cursor, ApiKeyEnvironment, ContentDisposition, CursorError};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
@@ -21,6 +20,7 @@ const BASE62_ALPHABET: &[u8; 62] =
 const API_KEY_PREFIX_LEN: usize = 8;
 const API_KEY_SECRET_LEN: usize = 32;
 const MAX_FILENAME_BYTES: usize = 255;
+const MAX_HANDLE_LEN: usize = 32;
 
 /// Errors returned by crypto, parsing, signing, and path sanitization helpers.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -99,14 +99,12 @@ pub fn derive_session_pepper_hex(api_key_pepper: &str) -> String {
 // Random tokens & API keys
 // ---------------------------------------------------------------------------
 
-/// Generates a random base62 string of `len` characters using the CSPRNG-seeded thread RNG.
-/// Uses rejection sampling to avoid modulo bias.
+/// Generates a random base62 string of `len` characters using rejection sampling.
 #[must_use]
 pub fn random_base62(len: usize) -> String {
     let mut rng = rand::rng();
     let mut out = String::with_capacity(len);
     let mut buf = [0u8; 1];
-    // 62 * 4 = 248; reject bytes >= 248 for uniform distribution.
     while out.len() < len {
         rng.fill(&mut buf);
         if buf[0] < 248 {
@@ -131,9 +129,6 @@ pub fn pkce_s256_challenge(verifier: &str) -> String {
 }
 
 /// Sanitizes a post-login redirect target so open redirects are impossible.
-///
-/// Only relative paths starting with a single `/` (not `//`) and containing no
-/// backslashes or ASCII control characters are preserved; everything else falls back to `"/"`.
 #[must_use]
 pub fn sanitize_login_redirect(raw: Option<&str>) -> String {
     let Some(candidate) = raw.map(str::trim) else {
@@ -244,29 +239,26 @@ const fn is_base62(b: u8) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Path normalization & filename sanitization
+// VFS Path Normalization, `/me` Alias Resolution & User Handle Derivation
 // ---------------------------------------------------------------------------
 
-/// Normalizes a logical object path and rejects traversal attacks.
+/// Normalizes an absolute virtual filesystem path (e.g., `/shared//docs/` -> `/shared/docs`, `/` -> `/`).
 ///
 /// Rejects:
-/// - empty paths after normalization
+/// - empty paths or paths not starting with `/`
 /// - null bytes or ASCII control characters
 /// - backslashes (`\` or `%5c`)
-/// - leading `/`
 /// - `.` or `..` segments (raw, URL-encoded `%2e%2e`, or double-encoded `%252e%252e`)
-///
-/// Duplicate internal slashes (`a//b`) are collapsed to `a/b`, and trailing slashes are stripped.
-pub fn normalize_object_path(raw: &str) -> Result<String, CryptoError> {
+pub fn normalize_fs_path(raw: &str) -> Result<String, CryptoError> {
     if raw.is_empty() {
         return Err(CryptoError::InvalidPath("path must not be empty"));
     }
-    if raw.starts_with('/') {
-        return Err(CryptoError::InvalidPath("path must not start with '/'"));
+    if !raw.starts_with('/') {
+        return Err(CryptoError::InvalidPath("path must start with '/'"));
     }
     validate_no_dangerous_chars(raw)?;
 
-    // Check up to two URL-decoding passes to catch `%2e%2e` and double-encoded `%252e%252e`.
+    // Check up to two URL-decoding passes to catch `%2e%2e`, `%252e%252e`, `%5c`, `%00`.
     let mut probe = raw.to_owned();
     for _ in 0..2 {
         let decoded = urlencoding::decode(&probe)
@@ -276,11 +268,6 @@ pub fn normalize_object_path(raw: &str) -> Result<String, CryptoError> {
             break;
         }
         validate_no_dangerous_chars(&decoded)?;
-        if decoded.starts_with('/') {
-            return Err(CryptoError::InvalidPath(
-                "decoded path must not start with '/'",
-            ));
-        }
         if contains_traversal_segment(&decoded) {
             return Err(CryptoError::InvalidPath(
                 "path must not contain traversal segments",
@@ -297,34 +284,122 @@ pub fn normalize_object_path(raw: &str) -> Result<String, CryptoError> {
 
     let segments: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
     if segments.is_empty() {
-        return Err(CryptoError::InvalidPath("path must not be empty"));
+        return Ok("/".to_owned());
     }
-    Ok(segments.join("/"))
+    Ok(format!("/{}", segments.join("/")))
 }
 
-/// Normalizes an API key `allowed_prefixes` entry.
-/// Empty string or `"*"` normalizes to `""` (meaning any path in allowed buckets).
-pub fn normalize_prefix(raw: &str) -> Result<String, CryptoError> {
-    if raw.is_empty() || raw == "*" {
-        return Ok(String::new());
-    }
-    normalize_object_path(raw)
-}
-
-/// Checks whether a normalized object path is permitted by a normalized prefix rule.
-/// Matching is segment-boundary-aware so `uploads` allows `uploads/a.png` but NOT `uploads-evil/a.png`.
+/// Splits a normalized VFS path into `(parent_path, name)`.
+///
+/// - `"/"` -> `(None, "/")`
+/// - `"/shared"` -> `(Some("/"), "shared")`
+/// - `"/users/alice/docs"` -> `(Some("/users/alice"), "docs")`
 #[must_use]
-pub fn path_matches_prefix(path: &str, normalized_prefix: &str) -> bool {
-    if normalized_prefix.is_empty() {
+pub fn split_parent_and_name(normalized_path: &str) -> (Option<String>, String) {
+    if normalized_path == "/" {
+        return (None, "/".to_owned());
+    }
+    match normalized_path.rsplit_once('/') {
+        Some(("", name)) => (Some("/".to_owned()), name.to_owned()),
+        Some((parent, name)) => (Some(parent.to_owned()), name.to_owned()),
+        None => (Some("/".to_owned()), normalized_path.to_owned()),
+    }
+}
+
+/// Expands the `/me` convenience alias strictly on a segment boundary:
+/// - `"/me"` -> `"/users/{handle}"`
+/// - `"/me/docs/a.pdf"` -> `"/users/{handle}/docs/a.pdf"`
+/// - `"/media/a.png"` -> unchanged (`"/media/a.png"`)
+#[must_use]
+pub fn resolve_me_path(normalized_path: &str, handle: &str) -> String {
+    if normalized_path == "/me" {
+        return format!("/users/{handle}");
+    }
+    if let Some(rest) = normalized_path.strip_prefix("/me/") {
+        return format!("/users/{handle}/{rest}");
+    }
+    normalized_path.to_owned()
+}
+
+/// Segment-boundary-aware check for whether a normalized VFS path falls under a normalized directory prefix.
+///
+/// - `path_matches_dir_prefix("/users/alice", "/")` -> `true`
+/// - `path_matches_dir_prefix("/users/alice/a.png", "/users/alice")` -> `true`
+/// - `path_matches_dir_prefix("/users/alice", "/users/alice")` -> `true`
+/// - `path_matches_dir_prefix("/users/alice2", "/users/alice")` -> `false`
+#[must_use]
+pub fn path_matches_dir_prefix(normalized_path: &str, normalized_prefix: &str) -> bool {
+    if normalized_prefix == "/" {
+        return normalized_path.starts_with('/');
+    }
+    if normalized_path == normalized_prefix {
         return true;
     }
-    if path == normalized_prefix {
-        return true;
+    normalized_path
+        .strip_prefix(normalized_prefix)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Returns true if `ancestor_dir` is a strict ancestor directory of `descendant_path`.
+#[must_use]
+pub fn is_strict_ancestor(ancestor_dir: &str, descendant_path: &str) -> bool {
+    ancestor_dir != descendant_path && path_matches_dir_prefix(descendant_path, ancestor_dir)
+}
+
+/// Lists all ancestor directory paths of `normalized_path` from `/` down to `normalized_path` inclusive.
+///
+/// Example: `"/users/alice/a"` -> `["/", "/users", "/users/alice", "/users/alice/a"]`.
+#[must_use]
+pub fn ancestor_paths(normalized_path: &str) -> Vec<String> {
+    if normalized_path == "/" {
+        return vec!["/".to_owned()];
     }
-    if let Some(rest) = path.strip_prefix(normalized_prefix) {
-        return rest.starts_with('/');
+    let mut out = vec!["/".to_owned()];
+    let mut acc = String::new();
+    for seg in normalized_path.split('/').filter(|s| !s.is_empty()) {
+        acc.push('/');
+        acc.push_str(seg);
+        out.push(acc.clone());
     }
-    false
+    out
+}
+
+/// Derives a clean lowercase ASCII directory handle from an email address (or fallback text).
+/// Collisions are resolved by the caller via DB uniqueness checks (e.g., appending `-2`, `-3`).
+#[must_use]
+pub fn derive_handle(email: &str, fallback: &str) -> String {
+    let local = email.split_once('@').map_or(email, |(l, _)| l);
+    let slug = slugify_ascii(local);
+    if !slug.is_empty() {
+        return slug;
+    }
+    let fb = slugify_ascii(fallback);
+    if !fb.is_empty() {
+        fb
+    } else {
+        "user".to_owned()
+    }
+}
+
+fn slugify_ascii(input: &str) -> String {
+    let mut out = String::with_capacity(input.len().min(MAX_HANDLE_LEN));
+    let mut last_dash = false;
+    for ch in input.chars() {
+        if out.len() >= MAX_HANDLE_LEN {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !out.is_empty() && !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
 }
 
 fn validate_no_dangerous_chars(s: &str) -> Result<(), CryptoError> {
@@ -346,9 +421,6 @@ fn contains_traversal_segment(s: &str) -> bool {
 }
 
 /// Sanitizes a user-supplied filename for safe HTTP `Content-Disposition` headers.
-///
-/// Strips directory components (`/` and `\`), control characters, quotes, and semicolons,
-/// truncates to 255 UTF-8 bytes, and falls back to `"download"` if empty.
 #[must_use]
 pub fn sanitize_filename(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
@@ -376,7 +448,7 @@ pub fn sanitize_filename(raw: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// MIME allowlist & XSS-safe Content-Disposition
+// MIME Inference, Compatibility & XSS-safe Content-Disposition
 // ---------------------------------------------------------------------------
 
 /// Extracts the normalized MIME type essence (lowercase, parameters stripped).
@@ -390,26 +462,26 @@ pub fn normalize_mime_essence(content_type: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Returns true if `content_type` matches an allowlist pattern (`image/png`, `image/*`, `*/*`).
+/// Resolves an optional `content_type`, inferring from `path` via `mime_guess` when absent
+/// and falling back to `"application/octet-stream"`.
 #[must_use]
-pub fn mime_matches_allowlist(content_type: &str, allowlist: &[String]) -> bool {
-    let essence = normalize_mime_essence(content_type);
-    if essence.is_empty() || !essence.contains('/') {
-        return false;
+pub fn resolve_content_type(path: &str, provided: Option<&str>) -> Option<String> {
+    match provided.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let essence = normalize_mime_essence(raw);
+            if essence.is_empty() || !essence.contains('/') {
+                None
+            } else {
+                Some(essence)
+            }
+        }
+        None => Some(
+            mime_guess::from_path(path)
+                .first_or_octet_stream()
+                .essence_str()
+                .to_ascii_lowercase(),
+        ),
     }
-    let Some((req_type, _)) = essence.split_once('/') else {
-        return false;
-    };
-    allowlist.iter().any(|raw_pat| {
-        let pat = normalize_mime_essence(raw_pat);
-        if pat == "*/*" {
-            return true;
-        }
-        if let Some(pat_type) = pat.strip_suffix("/*") {
-            return req_type == pat_type;
-        }
-        essence == pat
-    })
 }
 
 /// Checks whether the object's stored `Content-Type` matches the declared `Content-Type`.
@@ -424,7 +496,6 @@ pub fn mime_compatible(declared: &str, actual: Option<&str>) -> bool {
 }
 
 /// Returns true only for MIME types safe to serve `inline` on the isolated download origin.
-/// Active content (`text/html`, `image/svg+xml`, `javascript`, `xml`, etc.) is always denied.
 #[must_use]
 pub fn is_safe_inline_mime(content_type: &str) -> bool {
     let essence = normalize_mime_essence(content_type);
@@ -449,9 +520,6 @@ pub fn is_safe_inline_mime(content_type: &str) -> bool {
 }
 
 /// Computes the effective content disposition enforcing Stored-XSS defenses.
-///
-/// - Same-origin API responses (`same_origin == true`) ALWAYS return `Attachment`.
-/// - Active/non-allowlisted MIME types ALWAYS return `Attachment`, even on the isolated download origin.
 #[must_use]
 pub fn effective_disposition(
     requested: ContentDisposition,
@@ -469,8 +537,7 @@ pub fn effective_disposition(
     }
 }
 
-/// Builds an RFC 5987-compliant `Content-Disposition` header value with sanitized ASCII fallback
-/// and UTF-8 `filename*`.
+/// Builds an RFC 5987-compliant `Content-Disposition` header value.
 #[must_use]
 pub fn build_content_disposition(disposition: ContentDisposition, filename: &str) -> String {
     let safe = sanitize_filename(filename);
@@ -499,13 +566,13 @@ pub fn build_content_disposition(disposition: ContentDisposition, filename: &str
 }
 
 // ---------------------------------------------------------------------------
-// Isolated download URL HMAC signer (:8081/c/{file_id})
+// Isolated download URL HMAC signer (:8081/c/{node_id})
 // ---------------------------------------------------------------------------
 
-/// Signed query fields authenticating isolated download requests (`/c/{file_id}`).
+/// Signed query fields authenticating isolated download requests (`/c/{node_id}`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedDownloadParams {
-    pub file_id: Uuid,
+    pub node_id: Uuid,
     pub version_id: Option<String>,
     pub exp: i64,
     pub disp: ContentDisposition,
@@ -534,7 +601,6 @@ impl DownloadUrlSigner {
         }
     }
 
-    /// Computes a URL-safe base64 HMAC signature covering every field with length framing.
     #[must_use]
     pub fn sign(&self, params: &SignedDownloadParams) -> String {
         let payload = canonical_download_payload(params);
@@ -542,7 +608,6 @@ impl DownloadUrlSigner {
         URL_SAFE_NO_PAD.encode(mac)
     }
 
-    /// Verifies signature (constant-time) and expiration timestamp.
     pub fn verify(
         &self,
         params: &SignedDownloadParams,
@@ -563,13 +628,12 @@ impl DownloadUrlSigner {
         Ok(())
     }
 
-    /// Builds a complete signed URL rooted at `base_url` (e.g. `http://localhost:8081`).
     #[must_use]
     pub fn build_download_url(&self, base_url: &str, params: &SignedDownloadParams) -> String {
         let base = base_url.trim_end_matches('/');
         let safe_name = sanitize_filename(&params.filename);
         let canonical = SignedDownloadParams {
-            file_id: params.file_id,
+            node_id: params.node_id,
             version_id: params.version_id.clone(),
             exp: params.exp,
             disp: params.disp,
@@ -591,14 +655,14 @@ impl DownloadUrlSigner {
         query.push_str("&sig=");
         query.push_str(&sig);
 
-        format!("{base}/c/{}?{query}", canonical.file_id)
+        format!("{base}/c/{}?{query}", canonical.node_id)
     }
 }
 
 fn canonical_download_payload(params: &SignedDownloadParams) -> Vec<u8> {
     let mut buf = Vec::with_capacity(128);
     buf.extend_from_slice(b"file-api:dl:v1\0");
-    write_len_prefixed(&mut buf, params.file_id.as_bytes());
+    write_len_prefixed(&mut buf, params.node_id.as_bytes());
     match &params.version_id {
         Some(v) => {
             buf.push(1);
@@ -621,23 +685,16 @@ fn write_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 // ---------------------------------------------------------------------------
-// Strong ETag & keyset cursor helpers
+// Strong ETag & directory listing cursor helpers
 // ---------------------------------------------------------------------------
 
-/// Formats a strong opaque ETag for a bucket resource.
+/// Formats a strong opaque ETag for a VFS node resource.
 #[must_use]
-pub fn format_bucket_etag(bucket_id: Uuid, version: i32) -> String {
-    format!("\"bkt-{bucket_id}-v{version}\"")
-}
-
-/// Formats a strong opaque ETag for a file resource.
-#[must_use]
-pub fn format_file_etag(file_id: Uuid, version: i32) -> String {
-    format!("\"file-{file_id}-v{version}\"")
+pub fn format_node_etag(node_id: Uuid, version: i32) -> String {
+    format!("\"node-{node_id}-v{version}\"")
 }
 
 /// Strong ETag comparison for `If-Match` preconditions.
-/// Rejects weak ETags (`W/...`). Supports `*` and comma-separated lists.
 #[must_use]
 pub fn strong_etag_matches(header_value: &str, current_etag: &str) -> bool {
     let current = current_etag.trim();
@@ -651,7 +708,6 @@ pub fn strong_etag_matches(header_value: &str, current_etag: &str) -> bool {
 }
 
 /// Weak-tolerant ETag comparison for `If-None-Match` conditional GETs (`304`).
-/// Supports `*`, comma-separated lists, and strips optional `W/` prefixes.
 #[must_use]
 pub fn weak_etag_matches(header_value: &str, current_etag: &str) -> bool {
     let norm_current = strip_weak_prefix(current_etag.trim());
@@ -668,17 +724,20 @@ fn strip_weak_prefix(s: &str) -> &str {
     s.strip_prefix("W/").unwrap_or(s)
 }
 
-/// Keyset cursor payload for file listing ordered by `(created_at DESC, id DESC)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileCursor {
-    pub created_at: DateTime<Utc>,
-    pub id: Uuid,
+/// Keyset cursor payload for directory listings ordered by `(kind ASC, name ASC)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsListCursor {
+    pub kind: String,
+    pub name: String,
 }
 
-impl FileCursor {
+impl FsListCursor {
     #[must_use]
-    pub const fn new(created_at: DateTime<Utc>, id: Uuid) -> Self {
-        Self { created_at, id }
+    pub fn new(kind: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            name: name.into(),
+        }
     }
 
     pub fn encode(&self) -> Result<String, CursorError> {

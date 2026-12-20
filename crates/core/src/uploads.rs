@@ -1,26 +1,30 @@
-//! Upload orchestration service: native Presigned PUT via `staging/`, idempotent `complete`,
-//! abort, and optional `proxy_upload` with inline SHA-256 verification.
+//! Presigned PUT upload orchestration service (staging/ -> immutable blobs/ -> fs_nodes).
+//! Supports optional `content_type` inference (`mime_guess`), atomic overwrite, quota reservation,
+//! lease-guarded completion, compensating deletes, and `staging.cleanup` job enqueue.
 
-use crate::auth::{scopes, AuthContext};
+use crate::auth::AuthContext;
 use crate::crypto::{
-    constant_time_eq, mime_compatible, mime_matches_allowlist, normalize_mime_essence,
-    normalize_object_path, normalize_sha256_hex, sanitize_filename, sha256_hex,
+    constant_time_eq, mime_compatible, normalize_sha256_hex, resolve_content_type,
+    split_parent_and_name,
 };
 use crate::db_err::{
-    build_object_key, build_staging_key, i64_to_u64, map_db_err, map_storage_err, pg_error_code,
+    build_blob_key, build_staging_key, i64_to_u64, map_db_err, map_storage_err, pg_error_code,
     u64_to_i64,
 };
-use crate::files::FileRow;
+use crate::fs::{
+    compute_expires_at, ensure_dir_tree_tx, retire_file_node_tx, FsNodeRow, FsService,
+};
 use crate::jobs_enqueue::{
     enqueue_job, StagingCleanupPayload, DEFAULT_MAX_ATTEMPTS, JOB_STAGING_CLEANUP,
 };
+use crate::permissions::{effective_permission_for_ctx, AclService};
 use crate::quota::{QuotaService, ReserveQuotaParams};
 use api_types::{
-    ActorType, AppError, BucketId, DeletionReason, FileDto, FileId, UploadCompleteRequest,
-    UploadInitRequest, UploadInitResponse, UploadInstruction, UploadMode, UploadSessionDto,
-    UploadStatus, UploadId, Visibility,
+    AppError, DeletionReason, NodeId, UploadCompleteRequest, UploadCompleteResponse, UploadId,
+    UploadInitRequest, UploadInitResponse, UploadInstruction, UploadSessionDto, UploadStatus,
+    UserId,
 };
-use bytes::Bytes;
+use cache::SmallFileCache;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use std::collections::BTreeMap;
@@ -30,66 +34,21 @@ use std::time::Duration;
 use storage::{ObjectStorage, StorageError};
 use uuid::Uuid;
 
-/// Input for optional server-proxied uploads (`POST /v1/files/proxy`).
-#[derive(Debug, Clone)]
-pub struct ProxyUploadRequest {
-    pub bucket_id: BucketId,
-    pub filename: String,
-    pub path: Option<String>,
-    pub content_type: String,
-    pub data: Bytes,
-    pub expected_sha256: Option<String>,
-    pub ttl_seconds: Option<u64>,
-    pub metadata: Option<serde_json::Value>,
-}
-
-/// Service orchestrating single Presigned PUT uploads (staging -> copy -> commit) and proxy uploads.
-#[derive(Clone)]
-pub struct UploadService {
-    pool: PgPool,
-    storage: Arc<dyn ObjectStorage>,
-    quota: QuotaService,
-    max_single_bytes: u64,
-    presign_ttl: Duration,
-    proxy_upload_enabled: bool,
-    proxy_upload_max_bytes: u64,
-}
-
-impl std::fmt::Debug for UploadService {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UploadService")
-            .field("max_single_bytes", &self.max_single_bytes)
-            .field("presign_ttl", &self.presign_ttl)
-            .field("proxy_upload_enabled", &self.proxy_upload_enabled)
-            .field("proxy_upload_max_bytes", &self.proxy_upload_max_bytes)
-            .finish()
-    }
-}
-
-#[derive(sqlx::FromRow)]
-struct BucketPolicyRow {
-    storage_bucket_ref: String,
-    visibility: String,
-    max_file_bytes: i64,
-    allowed_mime_types: Option<Vec<String>>,
-    default_ttl_seconds: Option<i64>,
-    path_uniqueness: bool,
-    quota_max_file_bytes: i64,
-}
-
 #[derive(sqlx::FromRow)]
 struct UploadSessionRow {
     id: Uuid,
-    project_id: Uuid,
-    bucket_id: Uuid,
-    file_id: Uuid,
-    storage_bucket_ref: String,
-    mode: String,
+    user_id: Uuid,
+    node_id: Option<Uuid>,
+    target_path: String,
+    overwrite: bool,
+    storage_bucket: String,
     staging_key: String,
     object_key: String,
-    declared_size_bytes: i64,
     declared_content_type: String,
-    declared_sha256: Option<String>,
+    declared_size_bytes: i64,
+    declared_checksum_sha256: Option<String>,
+    ttl_seconds: Option<i64>,
+    metadata: serde_json::Value,
     status: String,
     expires_at: DateTime<Utc>,
     created_at: DateTime<Utc>,
@@ -99,18 +58,18 @@ struct UploadSessionRow {
 
 impl UploadSessionRow {
     fn into_dto(self) -> Result<UploadSessionDto, AppError> {
-        let mode = UploadMode::from_str(&self.mode)
-            .map_err(|e| AppError::internal(format!("invalid upload mode in db: {e}")))?;
         let status = UploadStatus::from_str(&self.status)
             .map_err(|e| AppError::internal(format!("invalid upload status in db: {e}")))?;
         Ok(UploadSessionDto {
             id: UploadId::from_uuid(self.id),
-            project_id: api_types::ProjectId::from_uuid(self.project_id),
-            bucket_id: BucketId::from_uuid(self.bucket_id),
-            file_id: FileId::from_uuid(self.file_id),
-            mode,
+            user_id: UserId::from_uuid(self.user_id),
+            node_id: self.node_id.map(NodeId::from_uuid),
+            target_path: self.target_path,
+            overwrite: self.overwrite,
             declared_size_bytes: i64_to_u64(self.declared_size_bytes),
             declared_content_type: self.declared_content_type,
+            declared_checksum_sha256: self.declared_checksum_sha256,
+            ttl_seconds: self.ttl_seconds.map(i64_to_u64),
             status,
             expires_at: self.expires_at,
             created_at: self.created_at,
@@ -120,127 +79,138 @@ impl UploadSessionRow {
     }
 }
 
+/// Service orchestrating Presigned `PUT` uploads (`<= upload_max_single_bytes`).
+#[derive(Clone)]
+pub struct UploadService {
+    pool: PgPool,
+    storage: Arc<dyn ObjectStorage>,
+    cache: Arc<dyn SmallFileCache>,
+    acls: AclService,
+    quota: QuotaService,
+    storage_bucket: String,
+    system_quota_bytes: i64,
+    max_concurrent_pending_uploads: i32,
+    max_single_bytes: u64,
+    presign_ttl: Duration,
+}
+
+impl std::fmt::Debug for UploadService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UploadService")
+            .field("storage_bucket", &self.storage_bucket)
+            .field("max_single_bytes", &self.max_single_bytes)
+            .field("presign_ttl", &self.presign_ttl)
+            .finish()
+    }
+}
+
 impl UploadService {
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn new(
         pool: PgPool,
         storage: Arc<dyn ObjectStorage>,
+        cache: Arc<dyn SmallFileCache>,
+        acls: AclService,
+        storage_bucket: String,
+        system_quota_bytes: i64,
+        max_concurrent_pending_uploads: i32,
         max_single_bytes: u64,
         presign_ttl: Duration,
-        proxy_upload_enabled: bool,
-        proxy_upload_max_bytes: u64,
     ) -> Self {
         Self {
             pool,
             storage,
+            cache,
+            acls,
             quota: QuotaService::new(),
+            storage_bucket,
+            system_quota_bytes,
+            max_concurrent_pending_uploads,
             max_single_bytes,
             presign_ttl,
-            proxy_upload_enabled,
-            proxy_upload_max_bytes,
         }
     }
 
-    /// Initializes a single Presigned PUT upload targeting `staging/{project}/{upload}`.
-    ///
-    /// - `mode: "multipart"` returns `501 not_implemented`.
-    /// - `presign_put` runs outside the database transaction.
+    /// Initializes a single Presigned PUT upload targeting `staging/{upload_id}`.
     pub async fn init(
         &self,
         ctx: &AuthContext,
         req: UploadInitRequest,
     ) -> Result<UploadInitResponse, AppError> {
-        ctx.require_scope(scopes::FILES_WRITE)?;
-        ctx.check_bucket_access(req.bucket_id.as_uuid())?;
-
-        match req.mode {
-            Some(UploadMode::Multipart) => {
-                return Err(AppError::NotImplemented {
-                    message: "multipart uploads are not supported in MVP".to_owned(),
-                });
-            }
-            Some(UploadMode::Proxy) => {
-                return Err(AppError::bad_request(
-                    "use POST /v1/files/proxy for proxy uploads",
-                ));
-            }
-            None | Some(UploadMode::Single) => {}
+        let target_path = FsService::resolve_path(ctx, &req.path)?;
+        if target_path == "/" {
+            return Err(AppError::Conflict {
+                code: "path_is_directory",
+                message: "cannot upload a file to root '/'".to_owned(),
+            });
         }
 
-        let policy = self
-            .load_bucket_policy(ctx.project_id(), req.bucket_id.as_uuid())
+        let rules = self
+            .acls
+            .load_rules_for_principal(ctx.user_role(), ctx.user_id())
             .await?;
-        let visibility = Visibility::from_str(&policy.visibility)
-            .map_err(|e| AppError::internal(format!("invalid visibility in db: {e}")))?;
+        if !effective_permission_for_ctx(ctx, &target_path, &rules).can_write() {
+            return Err(AppError::Forbidden {
+                code: "permission_denied",
+                message: format!("write access denied for '{target_path}'"),
+            });
+        }
 
-        let content_type = validate_content_type(&req.content_type, policy.allowed_mime_types.as_deref())?;
-        validate_size(
-            req.size_bytes,
-            i64_to_u64(policy.max_file_bytes),
-            i64_to_u64(policy.quota_max_file_bytes),
-            self.max_single_bytes,
-        )?;
+        if req.size_bytes > self.max_single_bytes {
+            return Err(AppError::payload_too_large(format!(
+                "size_bytes ({}) exceeds maximum single upload size ({})",
+                req.size_bytes, self.max_single_bytes
+            )));
+        }
         let size_i64 = u64_to_i64(req.size_bytes, "size_bytes")?;
 
-        let normalized_path = match req.path {
-            Some(p) => Some(
-                normalize_object_path(&p)
-                    .map_err(|e| AppError::bad_request(e.to_string()))?,
-            ),
-            None => None,
-        };
-        ctx.check_prefix_access(normalized_path.as_deref())?;
-
-        let filename = sanitize_filename(&req.filename);
+        let content_type = resolve_content_type(&target_path, req.content_type.as_deref())
+            .ok_or_else(|| AppError::bad_request("invalid content_type"))?;
         let declared_sha256 = validate_optional_sha256(req.checksum_sha256.as_deref())?;
         let metadata = validate_metadata(req.metadata)?;
-        let unique_path_key = if policy.path_uniqueness {
-            normalized_path.clone()
-        } else {
-            None
+        let ttl_i64 = match req.ttl_seconds {
+            None => None,
+            Some(0) => return Err(AppError::bad_request("ttl_seconds must be > 0")),
+            Some(secs) => Some(u64_to_i64(secs, "ttl_seconds")?),
         };
 
         let now = Utc::now();
-        let file_expires_at = compute_file_expires_at(
-            now,
-            req.ttl_seconds,
-            policy.default_ttl_seconds.map(i64_to_u64),
-        )?;
         let ttl_chrono = chrono::Duration::from_std(self.presign_ttl)
             .map_err(|_| AppError::internal("presign TTL exceeds chrono range"))?;
         let session_expires_at = now + ttl_chrono;
 
         let upload_id = Uuid::now_v7();
-        let file_id = Uuid::now_v7();
-        let staging_key = build_staging_key(ctx.project_id(), upload_id);
-        let object_key = build_object_key(visibility, ctx.project_id(), req.bucket_id.as_uuid(), file_id, now);
-        let checksum_source = declared_sha256.as_ref().map(|_| "client_declared");
+        let future_node_id = Uuid::now_v7();
+        let staging_key = build_staging_key(upload_id);
+        let object_key = build_blob_key(future_node_id, now);
 
-        // TX1: reserve quota + create pending file + pending upload session.
+        // TX1: preflight path check + reserve quota + insert pending upload session.
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| map_db_err(e, "begin upload init tx"))?;
 
-        if let Some(ref upk) = unique_path_key {
-            let exists: bool = sqlx::query_scalar(
-                r#"
-                SELECT EXISTS(
-                    SELECT 1 FROM files
-                    WHERE bucket_id = $1 AND unique_path_key = $2 AND status IN ('pending', 'ready')
-                )
-                "#,
-            )
-            .bind(req.bucket_id.as_uuid())
-            .bind(upk)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| map_db_err(e, "check path uniqueness"))?;
-            if exists {
+        let existing_kind: Option<String> = sqlx::query_scalar(
+            "SELECT kind FROM fs_nodes WHERE path = $1 AND status = 'active'",
+        )
+        .bind(&target_path)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e, "check existing path on upload init"))?;
+
+        if let Some(kind) = existing_kind.as_deref() {
+            if kind == "dir" {
+                return Err(AppError::Conflict {
+                    code: "path_is_directory",
+                    message: format!("'{target_path}' is an existing directory"),
+                });
+            }
+            if !req.overwrite {
                 return Err(AppError::Conflict {
                     code: "path_conflict",
-                    message: format!("a file already exists at path '{upk}'"),
+                    message: format!("a file already exists at '{target_path}'"),
                 });
             }
         }
@@ -249,10 +219,11 @@ impl UploadService {
             .reserve(
                 &mut tx,
                 ReserveQuotaParams {
-                    project_id: ctx.project_id(),
-                    file_id,
+                    user_id: ctx.user_id(),
                     upload_id,
                     size_bytes: size_i64,
+                    system_quota_bytes: self.system_quota_bytes,
+                    max_concurrent_pending_uploads: self.max_concurrent_pending_uploads,
                     reason: "upload_reserve",
                 },
             )
@@ -260,67 +231,31 @@ impl UploadService {
 
         sqlx::query(
             r#"
-            INSERT INTO files (
-                id, project_id, bucket_id, storage_bucket_ref, object_key,
-                path, unique_path_key, filename, content_type, size_bytes,
-                checksum_sha256, checksum_verified, checksum_source, metadata,
-                status, version, expires_at, created_by_type, created_by_id
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, false, $12, $13, 'pending', 1, $14, $15, $16)
-            "#,
-        )
-        .bind(file_id)
-        .bind(ctx.project_id())
-        .bind(req.bucket_id.as_uuid())
-        .bind(&policy.storage_bucket_ref)
-        .bind(&object_key)
-        .bind(&normalized_path)
-        .bind(&unique_path_key)
-        .bind(&filename)
-        .bind(&content_type)
-        .bind(size_i64)
-        .bind(&declared_sha256)
-        .bind(checksum_source)
-        .bind(&metadata)
-        .bind(file_expires_at)
-        .bind(ctx.actor_type().as_str())
-        .bind(ctx.actor_id())
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            if pg_error_code(&e).as_deref() == Some("23505") {
-                AppError::Conflict {
-                    code: "path_conflict",
-                    message: "a file already exists at the requested path".to_owned(),
-                }
-            } else {
-                map_db_err(e, "insert pending file")
-            }
-        })?;
-
-        sqlx::query(
-            r#"
             INSERT INTO upload_sessions (
-                id, project_id, bucket_id, file_id, storage_bucket_ref, mode,
-                staging_key, object_key, declared_size_bytes, declared_content_type,
-                declared_sha256, status, expires_at, created_by_type, created_by_id
+                id, user_id, node_id, target_path, overwrite, storage_bucket,
+                staging_key, object_key, declared_content_type, declared_size_bytes,
+                declared_checksum_sha256, ttl_seconds, metadata, status, expires_at
             )
-            VALUES ($1, $2, $3, $4, $5, 'single', $6, $7, $8, $9, $10, 'pending', $11, $12, $13)
+            VALUES (
+                $1, $2, NULL, $3, $4, $5,
+                $6, $7, $8, $9,
+                $10, $11, $12, 'pending', $13
+            )
             "#,
         )
         .bind(upload_id)
-        .bind(ctx.project_id())
-        .bind(req.bucket_id.as_uuid())
-        .bind(file_id)
-        .bind(&policy.storage_bucket_ref)
+        .bind(ctx.user_id())
+        .bind(&target_path)
+        .bind(req.overwrite)
+        .bind(&self.storage_bucket)
         .bind(&staging_key)
         .bind(&object_key)
-        .bind(size_i64)
         .bind(&content_type)
+        .bind(size_i64)
         .bind(&declared_sha256)
+        .bind(ttl_i64)
+        .bind(&metadata)
         .bind(session_expires_at)
-        .bind(ctx.actor_type().as_str())
-        .bind(ctx.actor_id())
         .execute(&mut *tx)
         .await
         .map_err(|e| map_db_err(e, "insert upload session"))?;
@@ -332,26 +267,18 @@ impl UploadService {
         // Presign PUT strictly outside DB transaction.
         let presigned = match self
             .storage
-            .presign_put(
-                &policy.storage_bucket_ref,
-                &staging_key,
-                &content_type,
-                self.presign_ttl,
-            )
+            .presign_put(&self.storage_bucket, &staging_key, &content_type, self.presign_ttl)
             .await
         {
-            Ok(req) => req,
+            Ok(p) => p,
             Err(err) => {
-                // Compensate so reserved quota and pending rows do not leak.
                 let _ = self
                     .abort_and_release_tx(
-                        ctx.project_id(),
+                        ctx.user_id(),
                         upload_id,
-                        file_id,
                         size_i64,
-                        &policy.storage_bucket_ref,
+                        &self.storage_bucket,
                         &staging_key,
-                        DeletionReason::UploadAborted,
                         "presign_put_failed",
                         false,
                     )
@@ -360,7 +287,7 @@ impl UploadService {
             }
         };
 
-        // Defense in depth: never send Content-Length to browser clients.
+        // Defense in depth: never include Content-Length in browser PUT headers.
         let headers: BTreeMap<String, String> = presigned
             .headers
             .into_iter()
@@ -369,7 +296,9 @@ impl UploadService {
 
         Ok(UploadInitResponse {
             upload_id: UploadId::from_uuid(upload_id),
-            file_id: FileId::from_uuid(file_id),
+            target_path,
+            content_type,
+            overwrite: req.overwrite,
             status: UploadStatus::Pending,
             upload: UploadInstruction::Single {
                 method: presigned.method,
@@ -380,37 +309,48 @@ impl UploadService {
         })
     }
 
-    /// Returns an upload session scoped to the caller's project and bucket access.
+    /// Returns an upload session owned by the caller (or any session for `Role::Admin`).
     pub async fn get(
         &self,
         ctx: &AuthContext,
         upload_id: UploadId,
     ) -> Result<UploadSessionDto, AppError> {
-        if ctx.require_scope(scopes::FILES_READ).is_err() {
-            ctx.require_scope(scopes::FILES_WRITE)?;
-        }
-        let row = self.load_session(ctx.project_id(), upload_id.as_uuid()).await?;
-        ctx.check_bucket_access(row.bucket_id)?;
+        let row = self.load_authorized_session(ctx, upload_id.as_uuid()).await?;
         row.into_dto()
     }
 
-    /// Completes a staged upload idempotently:
-    /// 1. Transitions `pending -> completing` with a 5-minute lease.
-    /// 2. Outside DB TX: `stat(staging)` verifying size + MIME, `copy(staging -> object_key)`, `stat(object_key)`.
-    /// 3. Final TX (`WHERE status = 'completing'`): marks `ready`/`completed`, commits quota, enqueues `staging.cleanup`.
-    /// 4. If lease was lost concurrently (`rows_affected == 0`), compensating-deletes `object_key`.
+    /// Completes a staged upload idempotently with lease guarding, staging verification,
+    /// server-side copy to immutable `blobs/{yyyy}/{mm}/{node_id}`, auto-mkdir, atomic overwrite,
+    /// compensating deletes on failure, and `staging.cleanup` job enqueue.
     pub async fn complete(
         &self,
         ctx: &AuthContext,
         upload_id: UploadId,
         req: UploadCompleteRequest,
-    ) -> Result<FileDto, AppError> {
-        ctx.require_scope(scopes::FILES_WRITE)?;
-        let session = self.load_session(ctx.project_id(), upload_id.as_uuid()).await?;
-        ctx.check_bucket_access(session.bucket_id)?;
+    ) -> Result<UploadCompleteResponse, AppError> {
+        let session = self.load_authorized_session(ctx, upload_id.as_uuid()).await?;
+
+        // Re-verify write permission against current ACLs / API key constraints.
+        let rules = self
+            .acls
+            .load_rules_for_principal(ctx.user_role(), ctx.user_id())
+            .await?;
+        if !effective_permission_for_ctx(ctx, &session.target_path, &rules).can_write() {
+            return Err(AppError::Forbidden {
+                code: "permission_denied",
+                message: format!("write access denied for '{}'", session.target_path),
+            });
+        }
 
         if session.status == UploadStatus::Completed.as_str() {
-            return self.load_file_dto(ctx.project_id(), session.file_id).await;
+            if let Some(node_id) = session.node_id {
+                let node = self.load_node_dto(node_id).await?;
+                return Ok(UploadCompleteResponse {
+                    node,
+                    overwritten: false,
+                });
+            }
+            return Err(AppError::internal("completed upload session missing node_id"));
         }
         if session.status == UploadStatus::Aborted.as_str()
             || session.status == UploadStatus::Expired.as_str()
@@ -422,7 +362,7 @@ impl UploadService {
         }
 
         let complete_sha256 = validate_optional_sha256(req.checksum_sha256.as_deref())?;
-        if let (Some(decl), Some(comp)) = (&session.declared_sha256, &complete_sha256) {
+        if let (Some(decl), Some(comp)) = (&session.declared_checksum_sha256, &complete_sha256) {
             if !constant_time_eq(decl.as_bytes(), comp.as_bytes()) {
                 return Err(AppError::UnprocessableEntity {
                     code: "checksum_mismatch",
@@ -432,7 +372,7 @@ impl UploadService {
             }
         }
 
-        // Claim completing lease atomically.
+        // Claim 5-minute completing lease atomically.
         let claimed: Option<Uuid> = sqlx::query_scalar(
             r#"
             UPDATE upload_sessions
@@ -441,22 +381,28 @@ impl UploadService {
                 completing_lease_until = now() + interval '5 minutes',
                 updated_at = now()
             WHERE id = $1
-              AND project_id = $2
               AND status = 'pending'
               AND expires_at > now()
             RETURNING id
             "#,
         )
         .bind(session.id)
-        .bind(ctx.project_id())
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| map_db_err(e, "claim completing lease"))?;
 
         if claimed.is_none() {
-            let latest = self.load_session(ctx.project_id(), session.id).await?;
+            let latest = self.load_authorized_session(ctx, session.id).await?;
             return match latest.status.as_str() {
-                "completed" => self.load_file_dto(ctx.project_id(), latest.file_id).await,
+                "completed" => {
+                    let node_id = latest
+                        .node_id
+                        .ok_or_else(|| AppError::internal("completed upload missing node_id"))?;
+                    Ok(UploadCompleteResponse {
+                        node: self.load_node_dto(node_id).await?,
+                        overwritten: false,
+                    })
+                }
                 "completing" => Err(AppError::Conflict {
                     code: "upload_completing",
                     message: "upload completion is already in progress".to_owned(),
@@ -475,7 +421,7 @@ impl UploadService {
         // Outside DB TX: verify staged object metadata.
         let staged = match self
             .storage
-            .stat(&session.storage_bucket_ref, &session.staging_key, None)
+            .stat(&session.storage_bucket, &session.staging_key, None)
             .await
         {
             Ok(meta) => meta,
@@ -497,16 +443,14 @@ impl UploadService {
         if staged.content_length != expected_size {
             let _ = self
                 .storage
-                .hard_delete_all_versions(&session.storage_bucket_ref, &session.staging_key)
+                .hard_delete_all_versions(&session.storage_bucket, &session.staging_key)
                 .await;
             self.abort_and_release_tx(
-                session.project_id,
+                session.user_id,
                 session.id,
-                session.file_id,
                 session.declared_size_bytes,
-                &session.storage_bucket_ref,
+                &session.storage_bucket,
                 &session.staging_key,
-                DeletionReason::QuotaMismatch,
                 "quota_mismatch",
                 true,
             )
@@ -523,16 +467,14 @@ impl UploadService {
         if !mime_compatible(&session.declared_content_type, staged.content_type.as_deref()) {
             let _ = self
                 .storage
-                .hard_delete_all_versions(&session.storage_bucket_ref, &session.staging_key)
+                .hard_delete_all_versions(&session.storage_bucket, &session.staging_key)
                 .await;
             self.abort_and_release_tx(
-                session.project_id,
+                session.user_id,
                 session.id,
-                session.file_id,
                 session.declared_size_bytes,
-                &session.storage_bucket_ref,
+                &session.storage_bucket,
                 &session.staging_key,
-                DeletionReason::PolicyViolation,
                 "policy_violation",
                 true,
             )
@@ -546,31 +488,27 @@ impl UploadService {
             });
         }
 
-        // Promote staging -> immutable object_key (same bucket, zero egress).
+        // Server-side copy from staging/ to immutable blobs/ key.
         if let Err(err) = self
             .storage
-            .copy(
-                &session.storage_bucket_ref,
-                &session.staging_key,
-                &session.object_key,
-            )
+            .copy(&session.storage_bucket, &session.staging_key, &session.object_key)
             .await
         {
             self.release_completing_lease(session.id).await;
             return Err(map_storage_err(err, "promote staged upload"));
         }
 
-        // S3 copy does not return VersionId; stat committed object_key afterwards.
+        // S3 copy does not return VersionId; stat promoted object afterwards.
         let committed = match self
             .storage
-            .stat(&session.storage_bucket_ref, &session.object_key, None)
+            .stat(&session.storage_bucket, &session.object_key, None)
             .await
         {
             Ok(meta) => meta,
             Err(err) => {
                 let _ = self
                     .storage
-                    .hard_delete_all_versions(&session.storage_bucket_ref, &session.object_key)
+                    .hard_delete_all_versions(&session.storage_bucket, &session.object_key)
                     .await;
                 self.release_completing_lease(session.id).await;
                 return Err(map_storage_err(err, "stat promoted object"));
@@ -583,7 +521,7 @@ impl UploadService {
             Err(err) => {
                 let _ = self
                     .storage
-                    .hard_delete_all_versions(&session.storage_bucket_ref, &session.object_key)
+                    .hard_delete_all_versions(&session.storage_bucket, &session.object_key)
                     .await;
                 self.release_completing_lease(session.id).await;
                 return Err(map_db_err(err, "begin upload complete tx"));
@@ -608,74 +546,193 @@ impl UploadService {
         .map_err(|e| map_db_err(e, "finalize upload session"))?;
 
         if finalized.is_none() {
-            // Timed out and reaped concurrently — roll back and compensating-delete promoted object.
             let _ = tx.rollback().await;
-            if let Err(del_err) = self
+            let _ = self
                 .storage
-                .hard_delete_all_versions(&session.storage_bucket_ref, &session.object_key)
-                .await
-            {
-                tracing::error!(
-                    error = %del_err,
-                    bucket = %session.storage_bucket_ref,
-                    object_key = %session.object_key,
-                    upload_id = %session.id,
-                    "compensating delete after lost completing lease failed"
-                );
-            }
+                .hard_delete_all_versions(&session.storage_bucket, &session.object_key)
+                .await;
             return Err(AppError::Conflict {
                 code: "upload_lease_lost",
                 message: "upload session expired or was reaped during completion".to_owned(),
             });
         }
 
-        let effective_sha = complete_sha256.or(session.declared_sha256);
-        let file_row: FileRow = sqlx::query_as(
+        let (parent_path, name) = split_parent_and_name(&session.target_path);
+        if let Some(ref parent) = parent_path {
+            if let Err(err) = ensure_dir_tree_tx(&mut tx, parent, Some(session.user_id)).await {
+                let _ = tx.rollback().await;
+                let _ = self
+                    .storage
+                    .hard_delete_all_versions(&session.storage_bucket, &session.object_key)
+                    .await;
+                let _ = self
+                    .abort_and_release_tx(
+                        session.user_id,
+                        session.id,
+                        session.declared_size_bytes,
+                        &session.storage_bucket,
+                        &session.staging_key,
+                        "parent_is_file",
+                        true,
+                    )
+                    .await;
+                return Err(err);
+            }
+        }
+
+        let existing_node: Option<FsNodeRow> = sqlx::query_as(
             r#"
-            UPDATE files
-            SET
-                status = 'ready',
-                storage_version_id = $2,
-                etag = $3,
-                checksum_sha256 = COALESCE($4, checksum_sha256),
-                checksum_source = CASE WHEN $4 IS NOT NULL THEN 'client_declared' ELSE checksum_source END,
-                version = version + 1,
-                updated_at = now()
-            WHERE id = $1 AND status = 'pending'
-            RETURNING
-                id, project_id, bucket_id, storage_bucket_ref, object_key,
-                storage_version_id, path, filename, content_type, size_bytes,
-                etag, checksum_sha256, checksum_verified, checksum_source,
+            SELECT
+                id, kind, path, parent_path, name, owner_user_id, is_system,
+                storage_bucket, object_key, storage_version_id, content_type,
+                size_bytes, etag, checksum_sha256, checksum_verified, checksum_source,
                 metadata, status, deletion_reason, version, expires_at,
-                created_by_type, created_by_id, created_at, updated_at, deleted_at
+                created_at, updated_at, deleted_at
+            FROM fs_nodes
+            WHERE path = $1 AND status = 'active'
+            FOR UPDATE
             "#,
         )
-        .bind(session.file_id)
-        .bind(committed.version_id)
-        .bind(committed.etag.or(req.etag))
-        .bind(effective_sha)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| map_db_err(e, "mark file ready"))?
-        .ok_or_else(|| {
-            AppError::Conflict {
-                code: "upload_lease_lost",
-                message: "pending file record is no longer available".to_owned(),
+            .bind(&session.target_path)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e, "lock target path on upload complete"))?;
+
+        let mut old_cache_key = None;
+        let overwritten = if let Some(existing) = existing_node {
+            if existing.kind == "dir" {
+                let _ = tx.rollback().await;
+                let _ = self
+                    .storage
+                    .hard_delete_all_versions(&session.storage_bucket, &session.object_key)
+                    .await;
+                let _ = self
+                    .abort_and_release_tx(
+                        session.user_id,
+                        session.id,
+                        session.declared_size_bytes,
+                        &session.storage_bucket,
+                        &session.staging_key,
+                        "target_is_dir",
+                        true,
+                    )
+                    .await;
+                return Err(AppError::Conflict {
+                    code: "path_is_directory",
+                    message: format!("'{}' is an existing directory", session.target_path),
+                });
             }
-        })?;
+            if !session.overwrite {
+                let _ = tx.rollback().await;
+                let _ = self
+                    .storage
+                    .hard_delete_all_versions(&session.storage_bucket, &session.object_key)
+                    .await;
+                let _ = self
+                    .abort_and_release_tx(
+                        session.user_id,
+                        session.id,
+                        session.declared_size_bytes,
+                        &session.storage_bucket,
+                        &session.staging_key,
+                        "path_conflict",
+                        true,
+                    )
+                    .await;
+                return Err(AppError::Conflict {
+                    code: "path_conflict",
+                    message: format!("a file already exists at '{}'", session.target_path),
+                });
+            }
+            old_cache_key = Some(
+                retire_file_node_tx(
+                    &mut tx,
+                    &self.quota,
+                    &existing,
+                    DeletionReason::Overwritten,
+                    "node_overwritten",
+                )
+                .await?,
+            );
+            true
+        } else {
+            false
+        };
+
+        let new_node_id = node_id_from_blob_key(&session.object_key).unwrap_or_else(Uuid::now_v7);
+        let effective_sha = complete_sha256.or(session.declared_checksum_sha256);
+        let checksum_source = effective_sha.as_ref().map(|_| "client_declared");
+        let expires_at = compute_expires_at(Utc::now(), session.ttl_seconds.map(i64_to_u64))?;
+
+        let node_row: FsNodeRow = sqlx::query_as(
+            r#"
+            INSERT INTO fs_nodes (
+                id, kind, path, parent_path, name, owner_user_id, is_system,
+                storage_bucket, object_key, storage_version_id, content_type,
+                size_bytes, etag, checksum_sha256, checksum_verified, checksum_source,
+                metadata, status, version, expires_at
+            )
+            VALUES (
+                $1, 'file', $2, $3, $4, $5, false,
+                $6, $7, $8, $9,
+                $10, $11, $12, false, $13,
+                $14, 'active', 1, $15
+            )
+            RETURNING
+                id, kind, path, parent_path, name, owner_user_id, is_system,
+                storage_bucket, object_key, storage_version_id, content_type,
+                size_bytes, etag, checksum_sha256, checksum_verified, checksum_source,
+                metadata, status, deletion_reason, version, expires_at,
+                created_at, updated_at, deleted_at
+            "#,
+        )
+            .bind(new_node_id)
+            .bind(&session.target_path)
+            .bind(parent_path.as_deref())
+            .bind(&name)
+            .bind(session.user_id)
+            .bind(&session.storage_bucket)
+            .bind(&session.object_key)
+            .bind(committed.version_id)
+            .bind(&session.declared_content_type)
+            .bind(session.declared_size_bytes)
+            .bind(committed.etag.or(req.etag))
+            .bind(&effective_sha)
+            .bind(checksum_source)
+            .bind(&session.metadata)
+            .bind(expires_at)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| {
+                if pg_error_code(&e).as_deref() == Some("23505") {
+                    AppError::Conflict {
+                        code: "path_conflict",
+                        message: format!("concurrent write conflicted at '{}'", session.target_path),
+                    }
+                } else {
+                    map_db_err(e, "insert fs_node on upload complete")
+                }
+            })?;
+
+        sqlx::query("UPDATE upload_sessions SET node_id = $2 WHERE id = $1")
+            .bind(session.id)
+            .bind(new_node_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e, "link completed upload session to node"))?;
 
         self.quota
             .commit(
                 &mut tx,
-                session.project_id,
-                session.file_id,
+                session.user_id,
+                new_node_id,
                 session.id,
                 session.declared_size_bytes,
             )
             .await?;
 
         let cleanup_payload = StagingCleanupPayload {
-            storage_bucket_ref: session.storage_bucket_ref.clone(),
+            storage_bucket: session.storage_bucket.clone(),
             staging_key: session.staging_key.clone(),
             upload_id: Some(session.id),
         };
@@ -688,32 +745,36 @@ impl UploadService {
             DEFAULT_MAX_ATTEMPTS,
         )
         .await
-        .map_err(|e| map_db_err(e, "enqueue staging cleanup"))?;
+        .map_err(|e| map_db_err(e, "enqueue staging.cleanup"))?;
 
         if let Err(err) = tx.commit().await {
-            // Best-effort compensation if commit outcome is definitively an error.
             let _ = self
                 .storage
-                .hard_delete_all_versions(&session.storage_bucket_ref, &session.object_key)
+                .hard_delete_all_versions(&session.storage_bucket, &session.object_key)
                 .await;
             return Err(map_db_err(err, "commit upload complete tx"));
         }
 
-        file_row.into_dto()
+        if let Some(old_key) = old_cache_key {
+            self.cache.remove(&old_key).await;
+        }
+
+        Ok(UploadCompleteResponse {
+            node: node_row.into_dto()?,
+            overwritten,
+        })
     }
 
-    /// Aborts a pending upload session, releases reserved quota, and schedules staging cleanup.
+    /// Aborts a pending upload session, releases reserved quota, and schedules `staging.cleanup`.
     pub async fn abort(
         &self,
         ctx: &AuthContext,
         upload_id: UploadId,
     ) -> Result<UploadSessionDto, AppError> {
-        ctx.require_scope(scopes::FILES_WRITE)?;
-        let session = self.load_session(ctx.project_id(), upload_id.as_uuid()).await?;
-        ctx.check_bucket_access(session.bucket_id)?;
+        let session = self.load_authorized_session(ctx, upload_id.as_uuid()).await?;
 
         match session.status.as_str() {
-            "aborted" => return session.into_dto(),
+            "aborted" | "expired" => return session.into_dto(),
             "completed" => {
                 return Err(AppError::Conflict {
                     code: "upload_already_completed",
@@ -726,412 +787,71 @@ impl UploadService {
                     message: "cannot abort an upload while completion is in progress".to_owned(),
                 });
             }
-            "expired" => return session.into_dto(),
             _ => {}
         }
 
         self.abort_and_release_tx(
-            session.project_id,
+            session.user_id,
             session.id,
-            session.file_id,
             session.declared_size_bytes,
-            &session.storage_bucket_ref,
+            &session.storage_bucket,
             &session.staging_key,
-            DeletionReason::UploadAborted,
             "upload_aborted",
             false,
         )
         .await?;
 
-        self.load_session(ctx.project_id(), session.id)
+        self.load_authorized_session(ctx, session.id)
             .await?
             .into_dto()
     }
 
-    /// Direct proxy upload (`<= PROXY_UPLOAD_MAX_BYTES`) verifying SHA-256 inline.
-    pub async fn proxy_upload(
+    async fn load_authorized_session(
         &self,
         ctx: &AuthContext,
-        req: ProxyUploadRequest,
-    ) -> Result<FileDto, AppError> {
-        if !self.proxy_upload_enabled {
-            return Err(AppError::Forbidden {
-                code: "proxy_upload_disabled",
-                message: "proxy uploads are disabled on this server".to_owned(),
-            });
-        }
-        ctx.require_scope(scopes::FILES_WRITE)?;
-        ctx.check_bucket_access(req.bucket_id.as_uuid())?;
-
-        let size_u64 = u64::try_from(req.data.len()).unwrap_or(u64::MAX);
-        if size_u64 > self.proxy_upload_max_bytes {
-            return Err(AppError::payload_too_large(format!(
-                "proxy upload exceeds limit of {} bytes",
-                self.proxy_upload_max_bytes
-            )));
-        }
-
-        let policy = self
-            .load_bucket_policy(ctx.project_id(), req.bucket_id.as_uuid())
-            .await?;
-        let visibility = Visibility::from_str(&policy.visibility)
-            .map_err(|e| AppError::internal(format!("invalid visibility in db: {e}")))?;
-
-        let content_type =
-            validate_content_type(&req.content_type, policy.allowed_mime_types.as_deref())?;
-        validate_size(
-            size_u64,
-            i64_to_u64(policy.max_file_bytes),
-            i64_to_u64(policy.quota_max_file_bytes),
-            self.proxy_upload_max_bytes,
-        )?;
-        let size_i64 = u64_to_i64(size_u64, "size_bytes")?;
-
-        let normalized_path = match req.path {
-            Some(p) => Some(
-                normalize_object_path(&p).map_err(|e| AppError::bad_request(e.to_string()))?,
-            ),
-            None => None,
-        };
-        ctx.check_prefix_access(normalized_path.as_deref())?;
-
-        let computed_sha = sha256_hex(&req.data);
-        if let Some(expected) = validate_optional_sha256(req.expected_sha256.as_deref())? {
-            if !constant_time_eq(computed_sha.as_bytes(), expected.as_bytes()) {
-                return Err(AppError::UnprocessableEntity {
-                    code: "checksum_mismatch",
-                    message: "uploaded payload SHA-256 does not match expected checksum".to_owned(),
-                });
-            }
-        }
-
-        let filename = sanitize_filename(&req.filename);
-        let metadata = validate_metadata(req.metadata)?;
-        let unique_path_key = if policy.path_uniqueness {
-            normalized_path.clone()
-        } else {
-            None
-        };
-        let now = Utc::now();
-        let file_expires_at = compute_file_expires_at(
-            now,
-            req.ttl_seconds,
-            policy.default_ttl_seconds.map(i64_to_u64),
-        )?;
-
-        let upload_id = Uuid::now_v7();
-        let file_id = Uuid::now_v7();
-        let staging_key = build_staging_key(ctx.project_id(), upload_id);
-        let object_key =
-            build_object_key(visibility, ctx.project_id(), req.bucket_id.as_uuid(), file_id, now);
-
-        // TX1: reserve quota + create pending file + completing proxy upload session.
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| map_db_err(e, "begin proxy upload tx"))?;
-
-        if let Some(ref upk) = unique_path_key {
-            let exists: bool = sqlx::query_scalar(
-                r#"
-                SELECT EXISTS(
-                    SELECT 1 FROM files
-                    WHERE bucket_id = $1 AND unique_path_key = $2 AND status IN ('pending', 'ready')
-                )
-                "#,
-            )
-            .bind(req.bucket_id.as_uuid())
-            .bind(upk)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| map_db_err(e, "check proxy path uniqueness"))?;
-            if exists {
-                return Err(AppError::Conflict {
-                    code: "path_conflict",
-                    message: format!("a file already exists at path '{upk}'"),
-                });
-            }
-        }
-
-        self.quota
-            .reserve(
-                &mut tx,
-                ReserveQuotaParams {
-                    project_id: ctx.project_id(),
-                    file_id,
-                    upload_id,
-                    size_bytes: size_i64,
-                    reason: "proxy_upload_reserve",
-                },
-            )
-            .await?;
-
-        sqlx::query(
-            r#"
-            INSERT INTO files (
-                id, project_id, bucket_id, storage_bucket_ref, object_key,
-                path, unique_path_key, filename, content_type, size_bytes,
-                checksum_sha256, checksum_verified, checksum_source, metadata,
-                status, version, expires_at, created_by_type, created_by_id
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, true, 'verified_proxy', $12, 'pending', 1, $13, $14, $15)
-            "#,
-        )
-        .bind(file_id)
-        .bind(ctx.project_id())
-        .bind(req.bucket_id.as_uuid())
-        .bind(&policy.storage_bucket_ref)
-        .bind(&object_key)
-        .bind(&normalized_path)
-        .bind(&unique_path_key)
-        .bind(&filename)
-        .bind(&content_type)
-        .bind(size_i64)
-        .bind(&computed_sha)
-        .bind(&metadata)
-        .bind(file_expires_at)
-        .bind(ctx.actor_type().as_str())
-        .bind(ctx.actor_id())
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            if pg_error_code(&e).as_deref() == Some("23505") {
-                AppError::Conflict {
-                    code: "path_conflict",
-                    message: "a file already exists at the requested path".to_owned(),
-                }
-            } else {
-                map_db_err(e, "insert pending proxy file")
-            }
-        })?;
-
-        sqlx::query(
-            r#"
-            INSERT INTO upload_sessions (
-                id, project_id, bucket_id, file_id, storage_bucket_ref, mode,
-                staging_key, object_key, declared_size_bytes, declared_content_type,
-                declared_sha256, status, expires_at, completing_lease_until,
-                created_by_type, created_by_id
-            )
-            VALUES ($1, $2, $3, $4, $5, 'proxy', $6, $7, $8, $9, $10, 'completing', now() + interval '5 minutes', now() + interval '5 minutes', $11, $12)
-            "#,
-        )
-        .bind(upload_id)
-        .bind(ctx.project_id())
-        .bind(req.bucket_id.as_uuid())
-        .bind(file_id)
-        .bind(&policy.storage_bucket_ref)
-        .bind(&staging_key)
-        .bind(&object_key)
-        .bind(size_i64)
-        .bind(&content_type)
-        .bind(&computed_sha)
-        .bind(ctx.actor_type().as_str())
-        .bind(ctx.actor_id())
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| map_db_err(e, "insert proxy upload session"))?;
-
-        tx.commit()
-            .await
-            .map_err(|e| map_db_err(e, "commit proxy upload reserve tx"))?;
-
-        // Write directly to immutable object_key outside DB transaction.
-        let put_meta = match self
-            .storage
-            .put_bytes(&policy.storage_bucket_ref, &object_key, &content_type, req.data)
-            .await
-        {
-            Ok(meta) => meta,
-            Err(err) => {
-                let _ = self
-                    .abort_and_release_tx(
-                        ctx.project_id(),
-                        upload_id,
-                        file_id,
-                        size_i64,
-                        &policy.storage_bucket_ref,
-                        &staging_key,
-                        DeletionReason::UploadAborted,
-                        "proxy_put_failed",
-                        true,
-                    )
-                    .await;
-                return Err(map_storage_err(err, "proxy put_bytes"));
-            }
-        };
-
-        let (version_id, etag) = if put_meta.version_id.is_some() && put_meta.etag.is_some() {
-            (put_meta.version_id, put_meta.etag)
-        } else {
-            match self
-                .storage
-                .stat(&policy.storage_bucket_ref, &object_key, None)
-                .await
-            {
-                Ok(stat_meta) => (
-                    stat_meta.version_id.or(put_meta.version_id),
-                    stat_meta.etag.or(put_meta.etag),
-                ),
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        object_key = %object_key,
-                        "stat after proxy put_bytes failed; falling back to put_bytes metadata"
-                    );
-                    (put_meta.version_id, put_meta.etag)
-                }
-            }
-        };
-
-        // Final TX: commit ready file and quota usage.
-        let mut tx = match self.pool.begin().await {
-            Ok(tx) => tx,
-            Err(err) => {
-                let _ = self
-                    .storage
-                    .hard_delete_all_versions(&policy.storage_bucket_ref, &object_key)
-                    .await;
-                return Err(map_db_err(err, "begin proxy finalize tx"));
-            }
-        };
-
-        let finalized: Option<Uuid> = sqlx::query_scalar(
-            r#"
-            UPDATE upload_sessions
-            SET status = 'completed', completed_at = now(), completing_lease_until = NULL, updated_at = now()
-            WHERE id = $1 AND status = 'completing'
-            RETURNING id
-            "#,
-        )
-        .bind(upload_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| map_db_err(e, "finalize proxy upload session"))?;
-
-        if finalized.is_none() {
-            let _ = tx.rollback().await;
-            let _ = self
-                .storage
-                .hard_delete_all_versions(&policy.storage_bucket_ref, &object_key)
-                .await;
-            return Err(AppError::Conflict {
-                code: "upload_lease_lost",
-                message: "proxy upload session lease expired before commit".to_owned(),
-            });
-        }
-
-        let file_row: FileRow = sqlx::query_as(
-            r#"
-            UPDATE files
-            SET
-                status = 'ready',
-                storage_version_id = $2,
-                etag = $3,
-                version = version + 1,
-                updated_at = now()
-            WHERE id = $1 AND status = 'pending'
-            RETURNING
-                id, project_id, bucket_id, storage_bucket_ref, object_key,
-                storage_version_id, path, filename, content_type, size_bytes,
-                etag, checksum_sha256, checksum_verified, checksum_source,
-                metadata, status, deletion_reason, version, expires_at,
-                created_by_type, created_by_id, created_at, updated_at, deleted_at
-            "#,
-        )
-        .bind(file_id)
-        .bind(version_id)
-        .bind(etag)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| map_db_err(e, "mark proxy file ready"))?;
-
-        self.quota
-            .commit(&mut tx, ctx.project_id(), file_id, upload_id, size_i64)
-            .await?;
-
-        if let Err(err) = tx.commit().await {
-            let _ = self
-                .storage
-                .hard_delete_all_versions(&policy.storage_bucket_ref, &object_key)
-                .await;
-            return Err(map_db_err(err, "commit proxy finalize tx"));
-        }
-
-        file_row.into_dto()
-    }
-
-    async fn load_bucket_policy(
-        &self,
-        project_id: Uuid,
-        bucket_id: Uuid,
-    ) -> Result<BucketPolicyRow, AppError> {
-        sqlx::query_as(
-            r#"
-            SELECT
-                b.storage_bucket_ref,
-                b.visibility,
-                b.max_file_bytes,
-                b.allowed_mime_types,
-                b.default_ttl_seconds,
-                b.path_uniqueness,
-                p.quota_max_file_bytes
-            FROM buckets b
-            JOIN projects p ON p.id = b.project_id
-            WHERE b.id = $1 AND b.project_id = $2
-            "#,
-        )
-        .bind(bucket_id)
-        .bind(project_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| map_db_err(e, "load bucket policy"))?
-        .ok_or_else(|| AppError::not_found("bucket not found"))
-    }
-
-    async fn load_session(
-        &self,
-        project_id: Uuid,
         upload_id: Uuid,
     ) -> Result<UploadSessionRow, AppError> {
-        sqlx::query_as(
+        let row: UploadSessionRow = sqlx::query_as(
             r#"
             SELECT
-                id, project_id, bucket_id, file_id, storage_bucket_ref, mode,
-                staging_key, object_key, declared_size_bytes, declared_content_type,
-                declared_sha256, status, expires_at, created_at, updated_at, completed_at
+                id, user_id, node_id, target_path, overwrite, storage_bucket,
+                staging_key, object_key, declared_content_type, declared_size_bytes,
+                declared_checksum_sha256, ttl_seconds, metadata, status,
+                expires_at, created_at, updated_at, completed_at
             FROM upload_sessions
-            WHERE id = $1 AND project_id = $2
+            WHERE id = $1
             "#,
         )
         .bind(upload_id)
-        .bind(project_id)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| map_db_err(e, "load upload session"))?
-        .ok_or_else(|| AppError::not_found("upload session not found"))
+        .ok_or_else(|| AppError::not_found("upload session not found"))?;
+
+        if row.user_id != ctx.user_id() && !ctx.user_role().is_admin() {
+            return Err(AppError::not_found("upload session not found"));
+        }
+        Ok(row)
     }
 
-    async fn load_file_dto(&self, project_id: Uuid, file_id: Uuid) -> Result<FileDto, AppError> {
-        let row: FileRow = sqlx::query_as(
+    async fn load_node_dto(&self, node_id: Uuid) -> Result<api_types::FsNodeDto, AppError> {
+        let row: FsNodeRow = sqlx::query_as(
             r#"
             SELECT
-                id, project_id, bucket_id, storage_bucket_ref, object_key,
-                storage_version_id, path, filename, content_type, size_bytes,
-                etag, checksum_sha256, checksum_verified, checksum_source,
+                id, kind, path, parent_path, name, owner_user_id, is_system,
+                storage_bucket, object_key, storage_version_id, content_type,
+                size_bytes, etag, checksum_sha256, checksum_verified, checksum_source,
                 metadata, status, deletion_reason, version, expires_at,
-                created_by_type, created_by_id, created_at, updated_at, deleted_at
-            FROM files
-            WHERE id = $1 AND project_id = $2
+                created_at, updated_at, deleted_at
+            FROM fs_nodes
+            WHERE id = $1
             "#,
         )
-        .bind(file_id)
-        .bind(project_id)
+        .bind(node_id)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| map_db_err(e, "load completed file"))?
-        .ok_or_else(|| AppError::not_found("file not found"))?;
+        .map_err(|e| map_db_err(e, "load completed node"))?
+        .ok_or_else(|| AppError::not_found("node not found"))?;
         row.into_dto()
     }
 
@@ -1151,13 +871,11 @@ impl UploadService {
     #[allow(clippy::too_many_arguments)]
     async fn abort_and_release_tx(
         &self,
-        project_id: Uuid,
+        user_id: Uuid,
         upload_id: Uuid,
-        file_id: Uuid,
         size_bytes: i64,
-        storage_bucket_ref: &str,
+        storage_bucket: &str,
         staging_key: &str,
-        deletion_reason: DeletionReason,
         quota_reason: &str,
         from_completing: bool,
     ) -> Result<(), AppError> {
@@ -1196,25 +914,12 @@ impl UploadService {
         };
 
         if updated.is_some() {
-            sqlx::query(
-                r#"
-                UPDATE files
-                SET status = 'deleted', deletion_reason = $2, deleted_at = now(), updated_at = now()
-                WHERE id = $1 AND status = 'pending'
-                "#,
-            )
-            .bind(file_id)
-            .bind(deletion_reason.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| map_db_err(e, "mark aborted file deleted"))?;
-
             self.quota
-                .release(&mut tx, project_id, file_id, upload_id, size_bytes, quota_reason)
+                .release_reservation(&mut tx, user_id, upload_id, size_bytes, quota_reason)
                 .await?;
 
             let cleanup_payload = StagingCleanupPayload {
-                storage_bucket_ref: storage_bucket_ref.to_owned(),
+                storage_bucket: storage_bucket.to_owned(),
                 staging_key: staging_key.to_owned(),
                 upload_id: Some(upload_id),
             };
@@ -1227,7 +932,7 @@ impl UploadService {
                 DEFAULT_MAX_ATTEMPTS,
             )
             .await
-            .map_err(|e| map_db_err(e, "enqueue staging cleanup on abort"))?;
+            .map_err(|e| map_db_err(e, "enqueue staging.cleanup on abort"))?;
         }
 
         tx.commit()
@@ -1235,36 +940,6 @@ impl UploadService {
             .map_err(|e| map_db_err(e, "commit abort upload tx"))?;
         Ok(())
     }
-}
-
-fn validate_content_type(raw: &str, allowlist: Option<&[String]>) -> Result<String, AppError> {
-    let essence = normalize_mime_essence(raw);
-    if essence.is_empty() || !essence.contains('/') {
-        return Err(AppError::bad_request("invalid content_type"));
-    }
-    if let Some(allowed) = allowlist {
-        if !allowed.is_empty() && !mime_matches_allowlist(&essence, allowed) {
-            return Err(AppError::unsupported_media_type(format!(
-                "content_type '{essence}' is not allowed for this bucket"
-            )));
-        }
-    }
-    Ok(essence)
-}
-
-fn validate_size(
-    size_bytes: u64,
-    bucket_max: u64,
-    project_max: u64,
-    server_max: u64,
-) -> Result<(), AppError> {
-    let effective_max = bucket_max.min(project_max).min(server_max);
-    if size_bytes > effective_max {
-        return Err(AppError::payload_too_large(format!(
-            "size_bytes ({size_bytes}) exceeds maximum allowed size ({effective_max})"
-        )));
-    }
-    Ok(())
 }
 
 fn validate_optional_sha256(raw: Option<&str>) -> Result<Option<String>, AppError> {
@@ -1284,22 +959,9 @@ fn validate_metadata(raw: Option<serde_json::Value>) -> Result<serde_json::Value
     }
 }
 
-fn compute_file_expires_at(
-    now: DateTime<Utc>,
-    req_ttl: Option<u64>,
-    bucket_default_ttl: Option<u64>,
-) -> Result<Option<DateTime<Utc>>, AppError> {
-    let Some(ttl_secs) = req_ttl.or(bucket_default_ttl) else {
-        return Ok(None);
-    };
-    if ttl_secs == 0 {
-        return Err(AppError::bad_request("ttl_seconds must be > 0"));
-    }
-    let delta = chrono::Duration::try_seconds(u64_to_i64(ttl_secs, "ttl_seconds")?)
-        .ok_or_else(|| AppError::bad_request("ttl_seconds exceeds supported range"))?;
-    Ok(Some(now + delta))
+fn node_id_from_blob_key(object_key: &str) -> Option<Uuid> {
+    object_key
+        .rsplit('/')
+        .next()
+        .and_then(|s| Uuid::parse_str(s).ok())
 }
-
-// Keep unused-import lints clean when ActorType is referenced in tests or future helpers.
-#[allow(dead_code)]
-fn _actor_type_check(_: ActorType) {}

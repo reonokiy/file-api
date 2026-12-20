@@ -2,7 +2,7 @@
 
 use crate::auth::AuthContext;
 use crate::db_err::{clamp_limit, map_db_err};
-use api_types::{ActorType, AppError, AuditLogDto, IdCursor, PageResponse, ProjectId};
+use api_types::{ActorType, AppError, AuditLogDto, AuditOutcome, IdCursor, PageResponse};
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::net::IpAddr;
@@ -27,16 +27,17 @@ const REDACTED_KEYS: &[&str] = &[
 /// Entry appended to `audit_logs`.
 #[derive(Debug, Clone)]
 pub struct AuditEntry {
-    pub project_id: Option<Uuid>,
     pub actor_type: ActorType,
     pub actor_id: Option<Uuid>,
     pub action: String,
     pub resource_type: String,
     pub resource_id: Option<Uuid>,
+    pub resource_path: Option<String>,
+    pub outcome: AuditOutcome,
+    pub metadata: Option<serde_json::Value>,
     pub request_id: Option<String>,
     pub ip: Option<String>,
     pub user_agent: Option<String>,
-    pub diff: Option<serde_json::Value>,
 }
 
 /// Recursively replaces secret-bearing JSON field values with `"[REDACTED]"`.
@@ -48,7 +49,10 @@ pub fn redact_secrets(value: serde_json::Value) -> serde_json::Value {
                 .into_iter()
                 .map(|(k, v)| {
                     let lower = k.to_ascii_lowercase();
-                    if REDACTED_KEYS.iter().any(|rk| lower == *rk || lower.ends_with(&format!("_{rk}"))) {
+                    if REDACTED_KEYS
+                        .iter()
+                        .any(|rk| lower == *rk || lower.ends_with(&format!("_{rk}")))
+                    {
                         (k, serde_json::Value::String("[REDACTED]".to_owned()))
                     } else {
                         (k, redact_secrets(v))
@@ -64,7 +68,7 @@ pub fn redact_secrets(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Service recording and listing project audit logs.
+/// Service recording and listing audit logs.
 #[derive(Debug, Clone)]
 pub struct AuditService {
     pool: PgPool,
@@ -79,7 +83,7 @@ impl AuditService {
     /// Writes an audit log record using the connection pool.
     pub async fn record(&self, entry: AuditEntry) -> Result<Uuid, AppError> {
         let id = Uuid::now_v7();
-        let diff = entry.diff.map(redact_secrets);
+        let metadata = entry.metadata.map(redact_secrets);
         let parsed_ip = entry
             .ip
             .as_deref()
@@ -89,23 +93,25 @@ impl AuditService {
         sqlx::query(
             r#"
             INSERT INTO audit_logs (
-                id, project_id, actor_type, actor_id, action, resource_type,
-                resource_id, request_id, ip, user_agent, diff
+                id, actor_type, actor_id, action, resource_type,
+                resource_id, resource_path, outcome, metadata,
+                request_id, ip, user_agent
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::inet, $10, $11)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::inet, $12)
             "#,
         )
         .bind(id)
-        .bind(entry.project_id)
         .bind(entry.actor_type.as_str())
         .bind(entry.actor_id)
         .bind(&entry.action)
         .bind(&entry.resource_type)
         .bind(entry.resource_id)
+        .bind(entry.resource_path.as_deref())
+        .bind(entry.outcome.as_str())
+        .bind(metadata)
         .bind(entry.request_id.as_deref())
         .bind(parsed_ip.as_deref())
         .bind(entry.user_agent.as_deref())
-        .bind(diff)
         .execute(&self.pool)
         .await
         .map_err(|e| map_db_err(e, "record audit log"))?;
@@ -118,7 +124,7 @@ impl AuditService {
         entry: AuditEntry,
     ) -> Result<Uuid, AppError> {
         let id = Uuid::now_v7();
-        let diff = entry.diff.map(redact_secrets);
+        let metadata = entry.metadata.map(redact_secrets);
         let parsed_ip = entry
             .ip
             .as_deref()
@@ -128,30 +134,32 @@ impl AuditService {
         sqlx::query(
             r#"
             INSERT INTO audit_logs (
-                id, project_id, actor_type, actor_id, action, resource_type,
-                resource_id, request_id, ip, user_agent, diff
+                id, actor_type, actor_id, action, resource_type,
+                resource_id, resource_path, outcome, metadata,
+                request_id, ip, user_agent
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::inet, $10, $11)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::inet, $12)
             "#,
         )
         .bind(id)
-        .bind(entry.project_id)
         .bind(entry.actor_type.as_str())
         .bind(entry.actor_id)
         .bind(&entry.action)
         .bind(&entry.resource_type)
         .bind(entry.resource_id)
+        .bind(entry.resource_path.as_deref())
+        .bind(entry.outcome.as_str())
+        .bind(metadata)
         .bind(entry.request_id.as_deref())
         .bind(parsed_ip.as_deref())
         .bind(entry.user_agent.as_deref())
-        .bind(diff)
         .execute(&mut **tx)
         .await
         .map_err(|e| map_db_err(e, "record audit log in tx"))?;
         Ok(id)
     }
 
-    /// Lists audit logs for the authenticated admin session's project.
+    /// Lists audit logs (admin session only).
     pub async fn list(
         &self,
         ctx: &AuthContext,
@@ -159,6 +167,7 @@ impl AuditService {
         cursor: Option<&str>,
         resource_type: Option<&str>,
         resource_id: Option<Uuid>,
+        resource_path: Option<&str>,
     ) -> Result<PageResponse<AuditLogDto>, AppError> {
         ctx.require_admin_session()?;
         let limit = clamp_limit(limit);
@@ -174,16 +183,17 @@ impl AuditService {
         #[derive(sqlx::FromRow)]
         struct AuditRow {
             id: Uuid,
-            project_id: Option<Uuid>,
             actor_type: String,
             actor_id: Option<Uuid>,
             action: String,
             resource_type: String,
             resource_id: Option<Uuid>,
+            resource_path: Option<String>,
+            outcome: String,
+            metadata: Option<serde_json::Value>,
             request_id: Option<String>,
             ip: Option<String>,
             user_agent: Option<String>,
-            diff: Option<serde_json::Value>,
             created_at: DateTime<Utc>,
         }
 
@@ -191,21 +201,22 @@ impl AuditService {
         let rows: Vec<AuditRow> = sqlx::query_as(
             r#"
             SELECT
-                id, project_id, actor_type, actor_id, action, resource_type,
-                resource_id, request_id, host(ip) AS ip, user_agent, diff, created_at
+                id, actor_type, actor_id, action, resource_type,
+                resource_id, resource_path, outcome, metadata,
+                request_id, host(ip) AS ip, user_agent, created_at
             FROM audit_logs
-            WHERE project_id = $1
-              AND ($2::uuid IS NULL OR id < $2)
-              AND ($3::text IS NULL OR resource_type = $3)
-              AND ($4::uuid IS NULL OR resource_id = $4)
+            WHERE ($1::uuid IS NULL OR id < $1)
+              AND ($2::text IS NULL OR resource_type = $2)
+              AND ($3::uuid IS NULL OR resource_id = $3)
+              AND ($4::text IS NULL OR resource_path = $4)
             ORDER BY id DESC
             LIMIT $5
             "#,
         )
-        .bind(ctx.project_id())
         .bind(cursor_id)
         .bind(resource_type)
         .bind(resource_id)
+        .bind(resource_path)
         .bind(fetch_limit)
         .fetch_all(&self.pool)
         .await
@@ -218,18 +229,21 @@ impl AuditService {
             last_id = Some(row.id);
             let actor_type = ActorType::from_str(&row.actor_type)
                 .map_err(|e| AppError::internal(format!("invalid actor_type in database: {e}")))?;
+            let outcome = AuditOutcome::from_str(&row.outcome)
+                .map_err(|e| AppError::internal(format!("invalid outcome in database: {e}")))?;
             items.push(AuditLogDto {
                 id: row.id,
-                project_id: row.project_id.map(ProjectId::from_uuid),
                 actor_type,
                 actor_id: row.actor_id,
                 action: row.action,
                 resource_type: row.resource_type,
                 resource_id: row.resource_id,
+                resource_path: row.resource_path,
+                outcome,
+                metadata: row.metadata,
                 request_id: row.request_id,
                 ip: row.ip,
                 user_agent: row.user_agent,
-                diff: row.diff,
                 created_at: row.created_at,
             });
         }

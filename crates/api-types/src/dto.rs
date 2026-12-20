@@ -1,8 +1,9 @@
 use crate::enums::{
-    ActorType, ApiKeyEnvironment, ChecksumSource, ContentDisposition, DeletionReason, DeliveryMode,
-    FileStatus, JobStatus, Role, UploadMode, UploadStatus, Visibility,
+    AclSubjectType, ActorType, ApiKeyEnvironment, AuditOutcome, ChecksumSource, ContentDisposition,
+    DeletionReason, DeliveryMode, JobStatus, NodeKind, NodeStatus, Permission, Role, UploadStatus,
 };
-use crate::ids::{ApiKeyId, BucketId, FileId, ProjectId, UploadId, UserId};
+use crate::ids::{AclId, ApiKeyId, NodeId, UploadId, UserId};
+use crate::pagination::PageMeta;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -10,78 +11,22 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
-// Buckets
+// Virtual Filesystem Nodes
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct BucketDto {
-    pub id: BucketId,
-    pub project_id: ProjectId,
-    pub name: String,
-    pub region: String,
-    pub visibility: Visibility,
-    pub max_file_bytes: u64,
+pub struct FsNodeDto {
+    pub id: NodeId,
+    pub kind: NodeKind,
+    pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub allowed_mime_types: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_ttl_seconds: Option<u64>,
-    pub cors_origins: Vec<String>,
-    pub path_uniqueness: bool,
-    pub version: i32,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct CreateBucketRequest {
+    pub parent_path: Option<String>,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub region: Option<String>,
-    #[serde(default = "default_visibility")]
-    pub visibility: Visibility,
+    pub owner_user_id: Option<UserId>,
+    pub is_system: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_file_bytes: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allowed_mime_types: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_ttl_seconds: Option<u64>,
-    #[serde(default)]
-    pub cors_origins: Vec<String>,
-    #[serde(default)]
-    pub path_uniqueness: bool,
-}
-
-const fn default_visibility() -> Visibility {
-    Visibility::Private
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct PatchBucketRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_file_bytes: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allowed_mime_types: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_ttl_seconds: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cors_origins: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path_uniqueness: Option<bool>,
-}
-
-// ---------------------------------------------------------------------------
-// Files
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct FileDto {
-    pub id: FileId,
-    pub project_id: ProjectId,
-    pub bucket_id: BucketId,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    pub filename: String,
-    pub content_type: String,
+    pub content_type: Option<String>,
     pub size_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
@@ -91,70 +36,82 @@ pub struct FileDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checksum_source: Option<ChecksumSource>,
     pub metadata: serde_json::Value,
-    pub status: FileStatus,
+    pub status: NodeStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deletion_reason: Option<DeletionReason>,
     pub version: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<DateTime<Utc>>,
-    pub created_by_type: ActorType,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub created_by_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deleted_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct PatchFileRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub filename: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
-    /// Disallowed in MVP; server responds with `422 Unprocessable Entity` if supplied.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub visibility: Option<Visibility>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct FsListResponse {
+    pub path: String,
+    pub effective_permission: Permission,
+    pub data: Vec<FsNodeDto>,
+    pub page: PageMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct MkdirRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct MoveNodeRequest {
+    pub from_path: String,
+    pub to_path: String,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DeleteNodeResponse {
+    pub path: String,
+    pub deleted_nodes: u64,
+    pub deleted_files: u64,
+    pub status: NodeStatus,
 }
 
 // ---------------------------------------------------------------------------
-// Uploads
+// Uploads (Direct Presigned PUT)
 // ---------------------------------------------------------------------------
+
+const fn default_overwrite_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct UploadInitRequest {
-    pub bucket_id: BucketId,
-    pub filename: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    pub content_type: String,
+    pub path: String,
     pub size_bytes: u64,
+    /// Optional MIME type; inferred from `path` via `mime_guess` (fallback `application/octet-stream`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    /// Defaults to `true` (atomically replaces an existing file at `path`).
+    #[serde(default = "default_overwrite_true")]
+    pub overwrite: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checksum_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ttl_seconds: Option<u64>,
     #[serde(default)]
     pub metadata: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<UploadMode>,
 }
 
-/// Discriminated upload instruction returned by `POST /v1/uploads`.
+/// Discriminated upload instruction returned by `POST /v1/fs/uploads`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum UploadInstruction {
     Single {
         method: String,
         url: String,
-        /// Headers the client MUST send on the PUT request (never includes Content-Length).
+        /// Headers the client MUST send on the PUT request (never includes `Content-Length`).
         headers: BTreeMap<String, String>,
-        expires_at: DateTime<Utc>,
-    },
-    Multipart {
-        part_size_bytes: u64,
-        total_parts: u32,
         expires_at: DateTime<Utc>,
     },
 }
@@ -162,7 +119,9 @@ pub enum UploadInstruction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct UploadInitResponse {
     pub upload_id: UploadId,
-    pub file_id: FileId,
+    pub target_path: String,
+    pub content_type: String,
+    pub overwrite: bool,
     pub status: UploadStatus,
     pub upload: UploadInstruction,
 }
@@ -176,14 +135,25 @@ pub struct UploadCompleteRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct UploadCompleteResponse {
+    pub node: FsNodeDto,
+    pub overwritten: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct UploadSessionDto {
     pub id: UploadId,
-    pub project_id: ProjectId,
-    pub bucket_id: BucketId,
-    pub file_id: FileId,
-    pub mode: UploadMode,
+    pub user_id: UserId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    pub target_path: String,
+    pub overwrite: bool,
     pub declared_size_bytes: u64,
     pub declared_content_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared_checksum_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
     pub status: UploadStatus,
     pub expires_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
@@ -196,8 +166,9 @@ pub struct UploadSessionDto {
 // Downloads
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct DownloadUrlRequest {
+    pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ttl_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -216,21 +187,122 @@ pub struct DownloadUrlResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Directory ACLs & Permission Checks
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct DirectoryAclDto {
+    pub id: AclId,
+    pub path_prefix: String,
+    pub subject_type: AclSubjectType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject_role: Option<Role>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject_user_id: Option<UserId>,
+    pub permission: Permission,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CreateDirectoryAclRequest {
+    pub path_prefix: String,
+    pub subject_type: AclSubjectType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject_role: Option<Role>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject_user_id: Option<UserId>,
+    pub permission: Permission,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PermissionCheckResponse {
+    pub user_id: UserId,
+    pub path: String,
+    pub effective_permission: Permission,
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_rule: Option<DirectoryAclDto>,
+}
+
+// ---------------------------------------------------------------------------
+// Users & Auth
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct UserDto {
+    pub id: UserId,
+    pub email: String,
+    pub handle: String,
+    pub home_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub role: Role,
+    pub is_active: bool,
+    pub email_verified: bool,
+    pub quota_bytes: u64,
+    pub used_bytes: u64,
+    pub reserved_bytes: u64,
+    pub file_count: u64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PatchUserRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<Role>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_active: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct OidcConfigResponse {
+    pub enabled: bool,
+    pub provider_name: String,
+    pub authorize_url: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct LogoutResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_session_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AuthMeResponse {
+    pub user_id: UserId,
+    pub email: String,
+    pub handle: String,
+    pub home_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub role: Role,
+    pub quota_bytes: u64,
+    pub used_bytes: u64,
+    pub reserved_bytes: u64,
+    pub file_count: u64,
+    pub csrf_token: String,
+}
+
+// ---------------------------------------------------------------------------
 // API Keys
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ApiKeyDto {
     pub id: ApiKeyId,
-    pub project_id: ProjectId,
+    pub user_id: UserId,
     pub name: String,
     pub environment: ApiKeyEnvironment,
     pub prefix: String,
-    pub scopes: Vec<String>,
-    /// `["*"]` represents access to all buckets in the project (stored as SQL `NULL`).
-    pub allowed_bucket_ids: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allowed_prefixes: Option<Vec<String>>,
+    pub permission: Permission,
+    /// Empty array means no extra prefix restriction beyond the owning user's effective permission.
+    pub allowed_prefixes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -246,12 +318,11 @@ pub struct CreateApiKeyRequest {
     pub name: String,
     #[serde(default = "default_api_key_env")]
     pub environment: ApiKeyEnvironment,
-    pub scopes: Vec<String>,
-    /// Omit or pass `["*"]` to allow all buckets in the project.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allowed_bucket_ids: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allowed_prefixes: Option<Vec<String>>,
+    /// Must be `read` or `write`.
+    pub permission: Permission,
+    /// Optional directory prefix allowlist; empty means no extra restriction beyond owning user.
+    #[serde(default)]
+    pub allowed_prefixes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<DateTime<Utc>>,
 }
@@ -267,37 +338,18 @@ pub struct CreateApiKeyResponse {
     pub secret: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct PatchApiKeyRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scopes: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allowed_bucket_ids: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allowed_prefixes: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
-}
-
 // ---------------------------------------------------------------------------
-// Quota, Usage & Admin
+// Quota, Usage, Audit, Jobs & Health
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct QuotaUsageDto {
-    pub project_id: ProjectId,
+pub struct QuotaScopeDto {
+    pub scope_key: String,
     pub quota_bytes: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub quota_file_count: Option<u64>,
-    pub quota_max_file_bytes: u64,
-    pub max_concurrent_pending_uploads: u32,
     pub used_bytes: u64,
     pub reserved_bytes: u64,
     pub file_count: u64,
     pub reserved_file_count: u64,
-    pub deleting_file_count: u64,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -312,43 +364,21 @@ pub struct CacheStatsDto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct AdminUsageResponse {
-    pub quota: QuotaUsageDto,
+    pub system_quota: QuotaScopeDto,
     pub cache: CacheStatsDto,
-    pub bucket_count: u64,
+    pub storage_bucket: String,
+    pub user_count: u64,
+    pub active_user_count: u64,
     pub active_api_key_count: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct OidcConfigResponse {
-    pub enabled: bool,
-    pub provider_name: String,
-    pub authorize_url: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct AdminLogoutResponse {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub end_session_url: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct AdminMeResponse {
-    pub user_id: UserId,
-    pub email: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
-    pub project_id: ProjectId,
-    pub project_slug: String,
-    pub project_name: String,
-    pub role: Role,
-    pub csrf_token: String,
+    pub active_file_count: u64,
+    pub active_dir_count: u64,
+    pub deleting_node_count: u64,
+    pub acl_rule_count: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct AuditLogDto {
     pub id: Uuid,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub project_id: Option<ProjectId>,
     pub actor_type: ActorType,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actor_id: Option<Uuid>,
@@ -357,13 +387,16 @@ pub struct AuditLogDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource_path: Option<String>,
+    pub outcome: AuditOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ip: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_agent: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub diff: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
 }
 

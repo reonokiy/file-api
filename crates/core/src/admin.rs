@@ -2,7 +2,7 @@
 
 use crate::auth::AuthContext;
 use crate::db_err::{clamp_limit, i64_to_u64, map_db_err};
-use crate::quota::QuotaService;
+use crate::quota::{QuotaService, SYSTEM_SCOPE};
 use api_types::{
     AdminUsageResponse, AppError, CacheStatsDto, IdCursor, JobDto, JobStatus, PageResponse,
 };
@@ -28,49 +28,90 @@ pub struct AdminDashboardService {
     pool: PgPool,
     cache: Arc<dyn SmallFileCache>,
     quota: QuotaService,
+    system_quota_bytes: i64,
+    storage_bucket: String,
 }
 
 impl std::fmt::Debug for AdminDashboardService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AdminDashboardService").finish()
+        f.debug_struct("AdminDashboardService")
+            .field("storage_bucket", &self.storage_bucket)
+            .finish()
     }
 }
 
 impl AdminDashboardService {
     #[must_use]
-    pub fn new(pool: PgPool, cache: Arc<dyn SmallFileCache>) -> Self {
+    pub fn new(
+        pool: PgPool,
+        cache: Arc<dyn SmallFileCache>,
+        system_quota_bytes: i64,
+        storage_bucket: String,
+    ) -> Self {
         Self {
             pool,
             cache,
             quota: QuotaService::new(),
+            system_quota_bytes,
+            storage_bucket,
         }
     }
 
-    /// Returns quota usage, deleting count, cache stats, bucket count, and active API key count.
+    /// Returns system quota usage, cache stats, user/key/node/ACL counts (admin only).
     pub async fn usage(&self, ctx: &AuthContext) -> Result<AdminUsageResponse, AppError> {
         ctx.require_admin_session()?;
-        let project_id = ctx.project_id();
 
-        let quota = self.quota.get_usage(&self.pool, project_id).await?;
-        let bucket_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM buckets WHERE project_id = $1")
-                .bind(project_id)
+        let system_quota = self
+            .quota
+            .get_scope_usage(&self.pool, SYSTEM_SCOPE, self.system_quota_bytes)
+            .await?;
+
+        let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| map_db_err(e, "count users"))?;
+
+        let active_user_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE is_active = true")
                 .fetch_one(&self.pool)
                 .await
-                .map_err(|e| map_db_err(e, "count project buckets"))?;
+                .map_err(|e| map_db_err(e, "count active users"))?;
 
         let active_api_key_count: i64 = sqlx::query_scalar(
             r#"
             SELECT COUNT(*) FROM api_keys
-            WHERE project_id = $1
-              AND revoked_at IS NULL
+            WHERE revoked_at IS NULL
               AND (expires_at IS NULL OR expires_at > now())
             "#,
         )
-        .bind(project_id)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| map_db_err(e, "count active API keys"))?;
+
+        let active_file_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM fs_nodes WHERE kind = 'file' AND status = 'active'",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| map_db_err(e, "count active files"))?;
+
+        let active_dir_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM fs_nodes WHERE kind = 'dir' AND status = 'active'",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| map_db_err(e, "count active directories"))?;
+
+        let deleting_node_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM fs_nodes WHERE status = 'deleting'")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| map_db_err(e, "count deleting nodes"))?;
+
+        let acl_rule_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM directory_acls")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| map_db_err(e, "count directory ACL rules"))?;
 
         let stats = self.cache.stats();
         let cache = CacheStatsDto {
@@ -82,14 +123,20 @@ impl AdminDashboardService {
         };
 
         Ok(AdminUsageResponse {
-            quota,
+            system_quota,
             cache,
-            bucket_count: i64_to_u64(bucket_count),
+            storage_bucket: self.storage_bucket.clone(),
+            user_count: i64_to_u64(user_count),
+            active_user_count: i64_to_u64(active_user_count),
             active_api_key_count: i64_to_u64(active_api_key_count),
+            active_file_count: i64_to_u64(active_file_count),
+            active_dir_count: i64_to_u64(active_dir_count),
+            deleting_node_count: i64_to_u64(deleting_node_count),
+            acl_rule_count: i64_to_u64(acl_rule_count),
         })
     }
 
-    /// Returns queue counts grouped by status (admin session only).
+    /// Returns queue counts grouped by status (admin only).
     pub async fn job_queue_counts(&self, ctx: &AuthContext) -> Result<JobQueueCounts, AppError> {
         ctx.require_admin_session()?;
 
@@ -119,7 +166,7 @@ impl AdminDashboardService {
         Ok(counts)
     }
 
-    /// Lists background jobs ordered by `id DESC` (admin session only).
+    /// Lists background jobs ordered by `id DESC` (admin only).
     pub async fn list_jobs(
         &self,
         ctx: &AuthContext,

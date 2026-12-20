@@ -1,18 +1,142 @@
 openapi: 3.1.0
 info:
   title: file-api
-  description: Self-hosted object storage gateway with direct Presigned PUT uploads, hybrid small-file caching, scoped API keys, and RFC 9457 error responses.
+  description: Self-hosted single-bucket Virtual Filesystem (VFS) gateway with directory-based ACLs, OIDC-only authentication, direct Presigned PUT uploads, hybrid small-file caching, scoped user API keys, and RFC 9457 error responses.
   version: 0.1.0
 servers:
 - url: http://localhost:8080
   description: Local control plane
 paths:
+  /v1/admin/acls:
+    get:
+      tags:
+      - admin
+      summary: List directory ACL rules (admin only).
+      operationId: adminListAcls
+      parameters:
+      - name: path_prefix
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Directory ACL rules
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/DirectoryAclDto'
+        '400':
+          description: Invalid path_prefix
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '403':
+          description: Admin session required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      security:
+      - adminSession: []
+      x-audience: internal
+    post:
+      tags:
+      - admin
+      summary: Create or update (upsert) a directory ACL rule (admin only).
+      operationId: adminCreateAcl
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateDirectoryAclRequest'
+        required: true
+      responses:
+        '201':
+          description: ACL rule created or updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DirectoryAclDto'
+        '400':
+          description: Invalid rule
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '403':
+          description: Admin session + CSRF required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Target user not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      security:
+      - adminSession: []
+      x-audience: internal
+  /v1/admin/acls/{acl_id}:
+    delete:
+      tags:
+      - admin
+      summary: Delete a directory ACL rule (admin only).
+      operationId: adminDeleteAcl
+      parameters:
+      - name: acl_id
+        in: path
+        description: Prefixed ACL rule identifier
+        required: true
+        schema:
+          $ref: '#/components/schemas/AclId'
+      responses:
+        '204':
+          description: ACL rule deleted
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '403':
+          description: Admin session + CSRF required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: ACL rule not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      security:
+      - adminSession: []
+      x-audience: internal
   /v1/admin/audit-logs:
     get:
       tags:
       - admin
-      summary: List project audit logs using cursor pagination (admin session only).
-      operationId: listAuditLogs
+      summary: List audit logs using cursor pagination (admin only).
+      operationId: adminListAuditLogs
       parameters:
       - name: limit
         in: query
@@ -32,6 +156,11 @@ paths:
         schema:
           type: string
       - name: resource_id
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: resource_path
         in: query
         required: false
         schema:
@@ -56,121 +185,20 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '403':
-          description: API keys rejected
+          description: Admin session required
           content:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
       security:
       - adminSession: []
-      x-audience: internal
-  /v1/admin/auth/logout:
-    post:
-      tags:
-      - admin
-      summary: Revoke the active admin session, clear the session cookie, and optionally return the IdP end-session URL.
-      operationId: adminLogout
-      responses:
-        '200':
-          description: Logged out
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AdminLogoutResponse'
-        '401':
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '403':
-          description: Invalid CSRF token or API key rejected
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-      security:
-      - adminSession: []
-      x-audience: internal
-  /v1/admin/auth/oidc/callback:
-    get:
-      tags:
-      - admin
-      summary: Complete the OIDC Authorization Code callback, issue an HttpOnly session cookie, and redirect back to Admin UI.
-      operationId: adminOidcCallback
-      parameters:
-      - name: code
-        in: query
-        required: false
-        schema:
-          type: string
-      - name: state
-        in: query
-        required: false
-        schema:
-          type: string
-      - name: error
-        in: query
-        required: false
-        schema:
-          type: string
-      - name: error_description
-        in: query
-        required: false
-        schema:
-          type: string
-      responses:
-        '302':
-          description: Redirect back to Admin UI (success or ?error=<code>)
-      x-audience: internal
-  /v1/admin/auth/oidc/config:
-    get:
-      tags:
-      - admin
-      summary: Return public OIDC login button metadata (whether enabled, provider name, authorize URL).
-      operationId: adminOidcConfig
-      responses:
-        '200':
-          description: OIDC login configuration
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/OidcConfigResponse'
-      x-audience: internal
-  /v1/admin/auth/oidc/start:
-    get:
-      tags:
-      - admin
-      summary: Begin OIDC Authorization Code + PKCE (`S256`) login and redirect the browser to the IdP.
-      operationId: adminOidcStart
-      parameters:
-      - name: redirect
-        in: query
-        required: false
-        schema:
-          type: string
-      responses:
-        '302':
-          description: Redirect to OIDC identity provider
-        '502':
-          description: Upstream IdP discovery error
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '503':
-          description: OIDC not configured
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
       x-audience: internal
   /v1/admin/jobs:
     get:
       tags:
       - admin
-      summary: List background worker jobs using cursor pagination (admin session only).
-      operationId: listJobs
+      summary: List background worker jobs using cursor pagination (admin only).
+      operationId: adminListJobs
       parameters:
       - name: status
         in: query
@@ -214,7 +242,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '403':
-          description: API keys rejected
+          description: Admin session required
           content:
             application/problem+json:
               schema:
@@ -222,19 +250,36 @@ paths:
       security:
       - adminSession: []
       x-audience: internal
-  /v1/admin/me:
+  /v1/admin/permissions/check:
     get:
       tags:
       - admin
-      summary: Return the currently authenticated admin user, active project, role, and CSRF token.
-      operationId: adminMe
+      summary: Explain the effective permission a target user has on a given VFS path (admin only).
+      operationId: adminCheckPermission
+      parameters:
+      - name: user_id
+        in: query
+        required: true
+        schema:
+          $ref: '#/components/schemas/UserId'
+      - name: path
+        in: query
+        required: true
+        schema:
+          type: string
       responses:
         '200':
-          description: Current admin session
+          description: Effective permission evaluation
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/AdminMeResponse'
+                $ref: '#/components/schemas/PermissionCheckResponse'
+        '400':
+          description: Invalid path or user_id
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
         '401':
           description: Unauthorized
           content:
@@ -242,7 +287,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '403':
-          description: API keys rejected
+          description: Admin session required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: User not found
           content:
             application/problem+json:
               schema:
@@ -254,11 +305,11 @@ paths:
     get:
       tags:
       - admin
-      summary: Return project quota utilization, cache statistics, bucket count, and active API key count.
-      operationId: getAdminUsage
+      summary: Return system quota utilization, cache statistics, and entity counts (admin only).
+      operationId: adminUsage
       responses:
         '200':
-          description: Project usage and cache stats
+          description: System usage and cache stats
           content:
             application/json:
               schema:
@@ -270,7 +321,101 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '403':
-          description: API keys rejected
+          description: Admin session required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      security:
+      - adminSession: []
+      x-audience: internal
+  /v1/admin/users:
+    get:
+      tags:
+      - admin
+      summary: List all users with quota utilization (admin only).
+      operationId: adminListUsers
+      parameters:
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Paginated users
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PageResponse_UserDto'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '403':
+          description: Admin session required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      security:
+      - adminSession: []
+      x-audience: internal
+  /v1/admin/users/{user_id}:
+    patch:
+      tags:
+      - admin
+      summary: Update a user's display name, role, active state, or quota bytes (admin only).
+      operationId: adminPatchUser
+      parameters:
+      - name: user_id
+        in: path
+        description: Prefixed user identifier
+        required: true
+        schema:
+          $ref: '#/components/schemas/UserId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatchUserRequest'
+        required: true
+      responses:
+        '200':
+          description: Updated user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserDto'
+        '400':
+          description: Invalid input
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '403':
+          description: Admin session + CSRF required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: User not found
           content:
             application/problem+json:
               schema:
@@ -282,7 +427,7 @@ paths:
     get:
       tags:
       - api-keys
-      summary: List project API keys (never returns secret hashes or plaintext secrets).
+      summary: List the authenticated user's own API keys.
       operationId: listApiKeys
       parameters:
       - name: limit
@@ -299,7 +444,7 @@ paths:
           type: string
       responses:
         '200':
-          description: Paginated API keys
+          description: Paginated user API keys
           content:
             application/json:
               schema:
@@ -311,19 +456,20 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '403':
-          description: Forbidden
+          description: Session required
           content:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
       security:
-      - apiKeyAuth: []
       - adminSession: []
       x-audience: public
     post:
       tags:
       - api-keys
-      summary: Create a scoped API key. Plaintext `secret` is returned once in this response.
+      summary: |-
+        Create a scoped API key owned by the authenticated user.
+        Effective permission is always intersected with the owning user's permissions.
       operationId: createApiKey
       requestBody:
         content:
@@ -351,7 +497,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '403':
-          description: Forbidden
+          description: Session required or invalid CSRF token
           content:
             application/problem+json:
               schema:
@@ -369,55 +515,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
       security:
-      - apiKeyAuth: []
       - adminSession: []
       x-audience: public
   /v1/api-keys/{key_id}:
-    get:
-      tags:
-      - api-keys
-      summary: Fetch metadata for a single API key.
-      operationId: getApiKey
-      parameters:
-      - name: key_id
-        in: path
-        description: Prefixed API key identifier
-        required: true
-        schema:
-          $ref: '#/components/schemas/ApiKeyId'
-      responses:
-        '200':
-          description: API key metadata
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiKeyDto'
-        '401':
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '403':
-          description: Forbidden
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '404':
-          description: Not found
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-      security:
-      - apiKeyAuth: []
-      - adminSession: []
-      x-audience: public
     delete:
       tags:
       - api-keys
-      summary: Revoke an API key immediately (idempotent).
+      summary: Revoke one of the authenticated user's own API keys (idempotent).
       operationId: revokeApiKey
       parameters:
       - name: key_id
@@ -436,52 +540,33 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '403':
-          description: Forbidden
+          description: Session required or invalid CSRF token
           content:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '404':
-          description: Not found
+          description: API key not found
           content:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
       security:
-      - apiKeyAuth: []
       - adminSession: []
       x-audience: public
-    patch:
+  /v1/auth/logout:
+    post:
       tags:
-      - api-keys
-      summary: Update mutable API key attributes (`name`, `scopes`, `allowed_bucket_ids`, `allowed_prefixes`, `expires_at`).
-      operationId: patchApiKey
-      parameters:
-      - name: key_id
-        in: path
-        description: Prefixed API key identifier
-        required: true
-        schema:
-          $ref: '#/components/schemas/ApiKeyId'
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/PatchApiKeyRequest'
-        required: true
+      - auth
+      summary: Revoke the active session, clear the session cookie, and optionally return the IdP end-session URL.
+      operationId: authLogout
       responses:
         '200':
-          description: Updated API key metadata
+          description: Logged out
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ApiKeyDto'
-        '400':
-          description: Invalid input
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
+                $ref: '#/components/schemas/LogoutResponse'
         '401':
           description: Unauthorized
           content:
@@ -489,172 +574,147 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '403':
-          description: Forbidden
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '404':
-          description: Not found
+          description: Invalid CSRF token or API key rejected
           content:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
       security:
-      - apiKeyAuth: []
       - adminSession: []
       x-audience: public
-  /v1/buckets:
+  /v1/auth/me:
     get:
       tags:
-      - buckets
-      summary: List logical buckets accessible to the caller.
-      operationId: listBuckets
+      - auth
+      summary: Return the currently authenticated user's profile, handle, home path, quota usage, and CSRF token.
+      operationId: authMe
+      responses:
+        '200':
+          description: Current authenticated session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthMeResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '403':
+          description: API keys rejected
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      security:
+      - adminSession: []
+      x-audience: public
+  /v1/auth/oidc/callback:
+    get:
+      tags:
+      - auth
+      summary: Complete the OIDC callback, issue an HttpOnly session cookie, and redirect back to the UI.
+      operationId: authOidcCallback
       parameters:
-      - name: limit
+      - name: code
         in: query
         required: false
         schema:
-          type: integer
-          format: int32
-          minimum: 0
-      - name: cursor
+          type: string
+      - name: state
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: error
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: error_description
         in: query
         required: false
         schema:
           type: string
       responses:
-        '200':
-          description: Paginated buckets
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/PageResponse_BucketDto'
-        '401':
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '403':
-          description: Forbidden
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-      security:
-      - apiKeyAuth: []
-      - adminSession: []
+        '302':
+          description: Redirect back to UI (success or ?error=<code>)
       x-audience: public
-    post:
-      tags:
-      - buckets
-      summary: Create a logical bucket (supports `Idempotency-Key`).
-      operationId: createBucket
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/CreateBucketRequest'
-        required: true
-      responses:
-        '201':
-          description: Created bucket
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/BucketDto'
-        '400':
-          description: Invalid input
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '401':
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '403':
-          description: Forbidden
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '409':
-          description: Bucket already exists or idempotency in progress
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '422':
-          description: Idempotency payload mismatch
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-      security:
-      - apiKeyAuth: []
-      - adminSession: []
-      x-audience: public
-  /v1/buckets/{bucket_id}:
+  /v1/auth/oidc/config:
     get:
       tags:
-      - buckets
-      summary: Fetch a single logical bucket and its strong `ETag`.
-      operationId: getBucket
-      parameters:
-      - name: bucket_id
-        in: path
-        description: Prefixed bucket identifier
-        required: true
-        schema:
-          $ref: '#/components/schemas/BucketId'
+      - auth
+      summary: Return public OIDC login configuration (enabled flag, provider name, authorize URL).
+      operationId: authOidcConfig
       responses:
         '200':
-          description: Bucket details
+          description: OIDC login configuration
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/BucketDto'
-        '401':
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '403':
-          description: Forbidden
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '404':
-          description: Not found
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-      security:
-      - apiKeyAuth: []
-      - adminSession: []
+                $ref: '#/components/schemas/OidcConfigResponse'
       x-audience: public
+  /v1/auth/oidc/start:
+    get:
+      tags:
+      - auth
+      summary: Begin OIDC Authorization Code + PKCE (`S256`) login and redirect the browser to the IdP.
+      operationId: authOidcStart
+      parameters:
+      - name: redirect
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '302':
+          description: Redirect to OIDC identity provider
+        '502':
+          description: Upstream IdP discovery error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '503':
+          description: OIDC not configured
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      x-audience: public
+  /v1/fs:
     delete:
       tags:
-      - buckets
-      summary: Delete an empty logical bucket.
-      operationId: deleteBucket
+      - fs
+      summary: Delete a file or directory (pass `recursive=true` for non-empty directories).
+      operationId: fsDelete
       parameters:
-      - name: bucket_id
-        in: path
-        description: Prefixed bucket identifier
+      - name: path
+        in: query
+        description: Virtual filesystem path to delete (supports `/me` and `/me/...`).
         required: true
         schema:
-          $ref: '#/components/schemas/BucketId'
+          type: string
+      - name: recursive
+        in: query
+        description: Required to be `true` when deleting non-empty directories.
+        required: false
+        schema:
+          type: boolean
       responses:
-        '204':
-          description: Bucket deleted
+        '200':
+          description: Node deleted or scheduled for hard delete
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteNodeResponse'
+        '400':
+          description: Invalid path
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
         '401':
           description: Unauthorized
           content:
@@ -662,19 +722,19 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '403':
-          description: Forbidden
+          description: Permission denied or system path protected
           content:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '404':
-          description: Not found
+          description: Path not found
           content:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '409':
-          description: Bucket is not empty
+          description: Directory not empty
           content:
             application/problem+json:
               schema:
@@ -683,31 +743,118 @@ paths:
       - apiKeyAuth: []
       - adminSession: []
       x-audience: public
-    patch:
+  /v1/fs/content:
+    get:
       tags:
-      - buckets
-      summary: Update logical bucket policies with optional `If-Match` optimistic concurrency.
-      operationId: patchBucket
+      - fs
+      summary: Download file bytes via same-origin control plane (forces `attachment` + sandbox CSP).
+      operationId: fsGetContent
       parameters:
-      - name: bucket_id
-        in: path
-        description: Prefixed bucket identifier
+      - name: path
+        in: query
+        description: File path to fetch (supports `/me` and `/me/...`).
         required: true
         schema:
-          $ref: '#/components/schemas/BucketId'
+          type: string
+      - name: disposition
+        in: query
+        required: false
+        schema:
+          $ref: '#/components/schemas/ContentDisposition'
+      - name: filename
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: File bytes
+        '206':
+          description: Partial content
+        '302':
+          description: Redirect to direct presigned storage GET for large files
+        '304':
+          description: Not Modified
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '403':
+          description: Permission denied
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: File not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      security:
+      - apiKeyAuth: []
+      - adminSession: []
+      x-audience: public
+    put:
+      tags:
+      - fs
+      summary: |-
+        1-step small file upload (`<= PROXY_UPLOAD_MAX_BYTES`) with inline SHA-256 verification.
+        Mounted with a dedicated `DefaultBodyLimit` equal to `proxy_upload_max_bytes`.
+      operationId: fsPutContent
+      parameters:
+      - name: path
+        in: query
+        description: Destination file path (supports `/me` and `/me/...`).
+        required: true
+        schema:
+          type: string
+      - name: overwrite
+        in: query
+        description: Defaults to `true` (atomically replaces existing file).
+        required: false
+        schema:
+          type: boolean
+      - name: checksum_sha256
+        in: query
+        description: Optional expected lowercase SHA-256 hex digest.
+        required: false
+        schema:
+          type: string
+      - name: ttl_seconds
+        in: query
+        description: Optional TTL in seconds before automatic expiration.
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
       requestBody:
+        description: Raw file bytes
         content:
-          application/json:
+          application/octet-stream:
             schema:
-              $ref: '#/components/schemas/PatchBucketRequest'
+              type: array
+              items:
+                type: integer
+                format: int32
+                minimum: 0
         required: true
       responses:
         '200':
-          description: Updated bucket
+          description: Existing file overwritten
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/BucketDto'
+                $ref: '#/components/schemas/FsNodeDto'
+        '201':
+          description: New file created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FsNodeDto'
         '400':
           description: Invalid input
           content:
@@ -721,117 +868,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '403':
-          description: Forbidden
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '404':
-          description: Not found
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '412':
-          description: If-Match ETag mismatch
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-      security:
-      - apiKeyAuth: []
-      - adminSession: []
-      x-audience: public
-  /v1/files:
-    get:
-      tags:
-      - files
-      summary: List files with keyset pagination ordered by `(created_at DESC, id DESC)`.
-      operationId: listFiles
-      parameters:
-      - name: bucket_id
-        in: query
-        required: false
-        schema:
-          type: string
-      - name: prefix
-        in: query
-        required: false
-        schema:
-          type: string
-      - name: status
-        in: query
-        required: false
-        schema:
-          $ref: '#/components/schemas/FileStatus'
-      - name: limit
-        in: query
-        required: false
-        schema:
-          type: integer
-          format: int32
-          minimum: 0
-      - name: cursor
-        in: query
-        required: false
-        schema:
-          type: string
-      responses:
-        '200':
-          description: Paginated files
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/PageResponse_FileDto'
-        '400':
-          description: Invalid query parameter
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '401':
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '403':
-          description: Forbidden
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-      security:
-      - apiKeyAuth: []
-      - adminSession: []
-      x-audience: public
-  /v1/files/proxy:
-    post:
-      tags:
-      - files
-      summary: Optional server-proxied multipart upload (`<= PROXY_UPLOAD_MAX_BYTES`) with inline SHA-256 verification.
-      operationId: proxyUploadFile
-      responses:
-        '201':
-          description: File uploaded and verified inline
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/FileDto'
-        '400':
-          description: Invalid multipart payload
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '401':
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '403':
-          description: Proxy uploads disabled, forbidden, or quota exceeded
+          description: Permission denied or quota exceeded
           content:
             application/problem+json:
               schema:
@@ -843,7 +880,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '413':
-          description: Payload exceeds PROXY_UPLOAD_MAX_BYTES
+          description: Payload too large
           content:
             application/problem+json:
               schema:
@@ -858,226 +895,31 @@ paths:
       - apiKeyAuth: []
       - adminSession: []
       x-audience: public
-  /v1/files/{file_id}:
-    get:
-      tags:
-      - files
-      summary: Fetch file metadata with `If-None-Match` (`304 Not Modified`) support.
-      operationId: getFile
-      parameters:
-      - name: file_id
-        in: path
-        description: Prefixed file identifier
-        required: true
-        schema:
-          $ref: '#/components/schemas/FileId'
-      responses:
-        '200':
-          description: File metadata
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/FileDto'
-        '304':
-          description: Not Modified
-        '401':
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '403':
-          description: Forbidden
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '404':
-          description: File not found
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-      security:
-      - apiKeyAuth: []
-      - adminSession: []
-      x-audience: public
-    delete:
-      tags:
-      - files
-      summary: Soft-delete a ready file immediately (`status = deleting`), evict cache, and enqueue async hard deletion (`202 Accepted`).
-      operationId: deleteFile
-      parameters:
-      - name: file_id
-        in: path
-        description: Prefixed file identifier
-        required: true
-        schema:
-          $ref: '#/components/schemas/FileId'
-      responses:
-        '202':
-          description: Deletion accepted and queued
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/FileDto'
-        '401':
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '403':
-          description: Forbidden
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '404':
-          description: File not found
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '409':
-          description: Pending upload must be aborted instead
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-      security:
-      - apiKeyAuth: []
-      - adminSession: []
-      x-audience: public
-    patch:
-      tags:
-      - files
-      summary: |-
-        Update mutable file metadata with `If-Match` optimistic concurrency.
-        Supplying a changed `visibility` returns `422 visibility_change_not_supported`.
-      operationId: patchFile
-      parameters:
-      - name: file_id
-        in: path
-        description: Prefixed file identifier
-        required: true
-        schema:
-          $ref: '#/components/schemas/FileId'
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/PatchFileRequest'
-        required: true
-      responses:
-        '200':
-          description: Updated file metadata
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/FileDto'
-        '400':
-          description: Invalid input
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '401':
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '403':
-          description: Forbidden
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '404':
-          description: File not found
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '412':
-          description: If-Match ETag mismatch
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '422':
-          description: Visibility change not supported in MVP
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-      security:
-      - apiKeyAuth: []
-      - adminSession: []
-      x-audience: public
-  /v1/files/{file_id}/content:
-    get:
-      tags:
-      - files
-      summary: Stream file content directly on the control plane (`GET /v1/files/{file_id}/content`).
-      description: 'Enforces AuthZ-before-cache and ALWAYS forces `Content-Disposition: attachment` on same-origin responses.'
-      operationId: getFileContent
-      parameters:
-      - name: file_id
-        in: path
-        description: Prefixed file identifier
-        required: true
-        schema:
-          $ref: '#/components/schemas/FileId'
-      responses:
-        '200':
-          description: File bytes (forced attachment)
-        '206':
-          description: Partial content
-        '302':
-          description: Redirect to direct object storage presigned GET
-        '304':
-          description: Not Modified
-        '401':
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '403':
-          description: Forbidden
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '404':
-          description: File not found or not ready
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '416':
-          description: Range Not Satisfiable
-      security:
-      - apiKeyAuth: []
-      - adminSession: []
-      x-audience: public
     head:
       tags:
-      - files
-      summary: Inspect file headers without transferring body (`HEAD /v1/files/{file_id}/content`).
-      operationId: headFileContent
+      - fs
+      summary: Retrieve headers for file content without body.
+      operationId: fsHeadContent
       parameters:
-      - name: file_id
-        in: path
-        description: Prefixed file identifier
+      - name: path
+        in: query
+        description: File path to fetch (supports `/me` and `/me/...`).
         required: true
         schema:
-          $ref: '#/components/schemas/FileId'
+          type: string
+      - name: disposition
+        in: query
+        required: false
+        schema:
+          $ref: '#/components/schemas/ContentDisposition'
+      - name: filename
+        in: query
+        required: false
+        schema:
+          type: string
       responses:
         '200':
-          description: File headers (forced attachment)
+          description: File headers
         '304':
           description: Not Modified
         '401':
@@ -1087,13 +929,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '403':
-          description: Forbidden
+          description: Permission denied
           content:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '404':
-          description: File not found or not ready
+          description: File not found
           content:
             application/problem+json:
               schema:
@@ -1102,21 +944,12 @@ paths:
       - apiKeyAuth: []
       - adminSession: []
       x-audience: public
-  /v1/files/{file_id}/download-url:
+  /v1/fs/download-url:
     post:
       tags:
-      - files
-      summary: |-
-        Generate a time-limited download URL routed to the isolated cache listener (`delivery: cache`)
-        or directly to object storage (`delivery: direct`).
-      operationId: createDownloadUrl
-      parameters:
-      - name: file_id
-        in: path
-        description: Prefixed file identifier
-        required: true
-        schema:
-          $ref: '#/components/schemas/FileId'
+      - fs
+      summary: Generate a signed download URL (routed to isolated cache listener `:8081` or direct presigned GET).
+      operationId: fsCreateDownloadUrl
       requestBody:
         content:
           application/json:
@@ -1130,6 +963,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DownloadUrlResponse'
+        '400':
+          description: Invalid path or directory
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
         '401':
           description: Unauthorized
           content:
@@ -1137,13 +976,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '403':
-          description: Forbidden
+          description: Permission denied
           content:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '404':
-          description: File not found or not ready
+          description: File not found
           content:
             application/problem+json:
               schema:
@@ -1152,11 +991,221 @@ paths:
       - apiKeyAuth: []
       - adminSession: []
       x-audience: public
-  /v1/uploads:
+  /v1/fs/list:
+    get:
+      tags:
+      - fs
+      summary: List entries in a VFS directory, hiding unreadable siblings while preserving navigable branches.
+      operationId: fsList
+      parameters:
+      - name: path
+        in: query
+        description: Directory path to list (supports `/me` and `/me/...`; defaults to `/`).
+        required: false
+        schema:
+          type: string
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Directory listing with effective_permission
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FsListResponse'
+        '400':
+          description: Invalid path or not a directory
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '403':
+          description: Permission denied
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Directory not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      security:
+      - apiKeyAuth: []
+      - adminSession: []
+      x-audience: public
+  /v1/fs/mkdir:
+    post:
+      tags:
+      - fs
+      summary: Create a directory (and any missing parent directories) idempotently.
+      operationId: fsMkdir
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MkdirRequest'
+        required: true
+      responses:
+        '201':
+          description: Directory created or already exists
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FsNodeDto'
+        '400':
+          description: Invalid path
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '403':
+          description: Permission denied
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '409':
+          description: Ancestor path is a file
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      security:
+      - apiKeyAuth: []
+      - adminSession: []
+      x-audience: public
+  /v1/fs/move:
+    post:
+      tags:
+      - fs
+      summary: Move or rename a file or directory atomically inside PostgreSQL (zero object-storage copy).
+      operationId: fsMove
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MoveNodeRequest'
+        required: true
+      responses:
+        '200':
+          description: Node moved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FsNodeDto'
+        '400':
+          description: Invalid move target
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '403':
+          description: Permission denied or system path protected
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Source not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '409':
+          description: Destination already exists
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      security:
+      - apiKeyAuth: []
+      - adminSession: []
+      x-audience: public
+  /v1/fs/stat:
+    get:
+      tags:
+      - fs
+      summary: Inspect metadata and strong ETag for a VFS file or directory node.
+      operationId: fsStat
+      parameters:
+      - name: path
+        in: query
+        description: Virtual filesystem path (supports `/me` and `/me/...`).
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Node metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FsNodeDto'
+        '304':
+          description: Not Modified
+        '400':
+          description: Invalid path
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '403':
+          description: Permission denied
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Node not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      security:
+      - apiKeyAuth: []
+      - adminSession: []
+      x-audience: public
+  /v1/fs/uploads:
     post:
       tags:
       - uploads
-      summary: Initialize a single Presigned PUT upload targeting `staging/{project}/{upload}`.
+      summary: Initialize a direct Presigned PUT upload session targeting `staging/`.
       operationId: initUpload
       requestBody:
         content:
@@ -1166,13 +1215,13 @@ paths:
         required: true
       responses:
         '201':
-          description: Upload session initialized with presigned PUT instructions
+          description: Upload session initialized with presigned PUT
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/UploadInitResponse'
         '400':
-          description: Invalid upload request
+          description: Invalid request
           content:
             application/problem+json:
               schema:
@@ -1184,13 +1233,19 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '403':
-          description: Forbidden or quota exceeded
+          description: Permission denied or quota exceeded
           content:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '409':
-          description: Path conflict or idempotency in progress
+          description: Path conflict or idempotency key in progress
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '413':
+          description: Exceeds max single upload size
           content:
             application/problem+json:
               schema:
@@ -1202,13 +1257,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '429':
-          description: Too many concurrent pending uploads
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '501':
-          description: Multipart upload reserved for V1
+          description: Too many pending uploads
           content:
             application/problem+json:
               schema:
@@ -1217,11 +1266,11 @@ paths:
       - apiKeyAuth: []
       - adminSession: []
       x-audience: public
-  /v1/uploads/{upload_id}:
+  /v1/fs/uploads/{upload_id}:
     get:
       tags:
       - uploads
-      summary: Fetch status of an upload session.
+      summary: Inspect an upload session owned by the caller (or any session for admins).
       operationId: getUpload
       parameters:
       - name: upload_id
@@ -1243,12 +1292,6 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
-        '403':
-          description: Forbidden
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
         '404':
           description: Upload session not found
           content:
@@ -1262,8 +1305,8 @@ paths:
     delete:
       tags:
       - uploads
-      summary: Abort a pending upload session, release reserved quota, and schedule staging cleanup.
-      operationId: abortUpload
+      summary: Abort a pending upload session via DELETE.
+      operationId: deleteUpload
       parameters:
       - name: upload_id
         in: path
@@ -1272,16 +1315,14 @@ paths:
         schema:
           $ref: '#/components/schemas/UploadId'
       responses:
-        '204':
-          description: Upload session aborted
+        '200':
+          description: Upload aborted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadSessionDto'
         '401':
           description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '403':
-          description: Forbidden
           content:
             application/problem+json:
               schema:
@@ -1302,11 +1343,53 @@ paths:
       - apiKeyAuth: []
       - adminSession: []
       x-audience: public
-  /v1/uploads/{upload_id}/complete:
+  /v1/fs/uploads/{upload_id}/abort:
     post:
       tags:
       - uploads
-      summary: Verify staged object, promote to immutable object key, and mark file `ready`.
+      summary: Abort a pending upload session, release reserved quota, and enqueue staging cleanup.
+      operationId: abortUpload
+      parameters:
+      - name: upload_id
+        in: path
+        description: Prefixed upload session identifier
+        required: true
+        schema:
+          $ref: '#/components/schemas/UploadId'
+      responses:
+        '200':
+          description: Upload aborted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadSessionDto'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '404':
+          description: Upload session not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '409':
+          description: Upload already completed or completing
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+      security:
+      - apiKeyAuth: []
+      - adminSession: []
+      x-audience: public
+  /v1/fs/uploads/{upload_id}/complete:
+    post:
+      tags:
+      - uploads
+      summary: Complete a staged Presigned PUT upload, promoting it atomically to `fs_nodes`.
       operationId: completeUpload
       parameters:
       - name: upload_id
@@ -1323,17 +1406,11 @@ paths:
         required: true
       responses:
         '200':
-          description: Committed ready file metadata
+          description: Upload completed
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/FileDto'
-        '400':
-          description: Invalid request
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
+                $ref: '#/components/schemas/UploadCompleteResponse'
         '401':
           description: Unauthorized
           content:
@@ -1341,7 +1418,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '403':
-          description: Forbidden
+          description: Permission denied
           content:
             application/problem+json:
               schema:
@@ -1353,49 +1430,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '409':
-          description: Staging object missing, expired, or completing
+          description: Upload expired, closed, or staging object missing
           content:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
         '422':
-          description: Quota mismatch, policy violation, or checksum mismatch
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-      security:
-      - apiKeyAuth: []
-      - adminSession: []
-      x-audience: public
-  /v1/uploads/{upload_id}/parts/presign:
-    post:
-      tags:
-      - uploads
-      summary: Reserved V1 multipart part presigning endpoint (always returns `501 not_implemented` in MVP).
-      operationId: presignUploadParts
-      parameters:
-      - name: upload_id
-        in: path
-        description: Prefixed upload session identifier
-        required: true
-        schema:
-          $ref: '#/components/schemas/UploadId'
-      responses:
-        '401':
-          description: Unauthorized
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '403':
-          description: Forbidden
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '501':
-          description: Multipart uploads are reserved for V1
+          description: Size/MIME/checksum mismatch
           content:
             application/problem+json:
               schema:
@@ -1406,94 +1447,89 @@ paths:
       x-audience: public
 components:
   schemas:
+    AclId:
+      type: string
+      description: Prefixed directory ACL rule identifier (`acl_<uuidv7>`).
+      example: acl_01950f4c-8d2a-7c3b-9e1f-2a3b4c5d6e7f
+    AclSubjectType:
+      type: string
+      description: Subject target kind for a directory ACL rule.
+      enum:
+      - role
+      - user
     ActorType:
       type: string
-      description: Principal category recorded in audit logs and resource ownership fields.
+      description: Principal category recorded in audit logs.
       enum:
       - user
       - api_key
-      - client_token
       - system
-    AdminLogoutResponse:
-      type: object
-      properties:
-        end_session_url:
-          type:
-          - string
-          - 'null'
-    AdminMeResponse:
-      type: object
-      required:
-      - user_id
-      - email
-      - project_id
-      - project_slug
-      - project_name
-      - role
-      - csrf_token
-      properties:
-        csrf_token:
-          type: string
-        display_name:
-          type:
-          - string
-          - 'null'
-        email:
-          type: string
-        project_id:
-          $ref: '#/components/schemas/ProjectId'
-        project_name:
-          type: string
-        project_slug:
-          type: string
-        role:
-          $ref: '#/components/schemas/Role'
-        user_id:
-          $ref: '#/components/schemas/UserId'
     AdminUsageResponse:
       type: object
       required:
-      - quota
+      - system_quota
       - cache
-      - bucket_count
+      - storage_bucket
+      - user_count
+      - active_user_count
       - active_api_key_count
+      - active_file_count
+      - active_dir_count
+      - deleting_node_count
+      - acl_rule_count
       properties:
+        acl_rule_count:
+          type: integer
+          format: int64
+          minimum: 0
         active_api_key_count:
           type: integer
           format: int64
           minimum: 0
-        bucket_count:
+        active_dir_count:
+          type: integer
+          format: int64
+          minimum: 0
+        active_file_count:
+          type: integer
+          format: int64
+          minimum: 0
+        active_user_count:
           type: integer
           format: int64
           minimum: 0
         cache:
           $ref: '#/components/schemas/CacheStatsDto'
-        quota:
-          $ref: '#/components/schemas/QuotaUsageDto'
+        deleting_node_count:
+          type: integer
+          format: int64
+          minimum: 0
+        storage_bucket:
+          type: string
+        system_quota:
+          $ref: '#/components/schemas/QuotaScopeDto'
+        user_count:
+          type: integer
+          format: int64
+          minimum: 0
     ApiKeyDto:
       type: object
       required:
       - id
-      - project_id
+      - user_id
       - name
       - environment
       - prefix
-      - scopes
-      - allowed_bucket_ids
+      - permission
+      - allowed_prefixes
       - created_at
       - updated_at
       properties:
-        allowed_bucket_ids:
+        allowed_prefixes:
           type: array
           items:
             type: string
-          description: '`["*"]` represents access to all buckets in the project (stored as SQL `NULL`).'
-        allowed_prefixes:
-          type:
-          - array
-          - 'null'
-          items:
-            type: string
+          description: Empty array means no extra prefix restriction beyond the owning user's effective permission.
         created_at:
           type: string
           format: date-time
@@ -1513,22 +1549,20 @@ components:
           format: date-time
         name:
           type: string
+        permission:
+          $ref: '#/components/schemas/Permission'
         prefix:
           type: string
-        project_id:
-          $ref: '#/components/schemas/ProjectId'
         revoked_at:
           type:
           - string
           - 'null'
           format: date-time
-        scopes:
-          type: array
-          items:
-            type: string
         updated_at:
           type: string
           format: date-time
+        user_id:
+          $ref: '#/components/schemas/UserId'
     ApiKeyEnvironment:
       type: string
       description: API key environment prefix (`fapi_live_...` vs `fapi_test_...`).
@@ -1546,6 +1580,7 @@ components:
       - actor_type
       - action
       - resource_type
+      - outcome
       - created_at
       properties:
         action:
@@ -1560,7 +1595,6 @@ components:
         created_at:
           type: string
           format: date-time
-        diff: {}
         id:
           type: string
           format: uuid
@@ -1568,10 +1602,9 @@ components:
           type:
           - string
           - 'null'
-        project_id:
-          oneOf:
-          - $ref: '#/components/schemas/ProjectId'
-          - type: 'null'
+        metadata: {}
+        outcome:
+          $ref: '#/components/schemas/AuditOutcome'
         request_id:
           type:
           - string
@@ -1581,72 +1614,69 @@ components:
           - string
           - 'null'
           format: uuid
+        resource_path:
+          type:
+          - string
+          - 'null'
         resource_type:
           type: string
         user_agent:
           type:
           - string
           - 'null'
-    BucketDto:
+    AuditOutcome:
+      type: string
+      description: Outcome recorded in audit logs.
+      enum:
+      - success
+      - denied
+      - error
+    AuthMeResponse:
       type: object
       required:
-      - id
-      - project_id
-      - name
-      - region
-      - visibility
-      - max_file_bytes
-      - cors_origins
-      - path_uniqueness
-      - version
-      - created_at
-      - updated_at
+      - user_id
+      - email
+      - handle
+      - home_path
+      - role
+      - quota_bytes
+      - used_bytes
+      - reserved_bytes
+      - file_count
+      - csrf_token
       properties:
-        allowed_mime_types:
-          type:
-          - array
-          - 'null'
-          items:
-            type: string
-        cors_origins:
-          type: array
-          items:
-            type: string
-        created_at:
+        csrf_token:
           type: string
-          format: date-time
-        default_ttl_seconds:
+        display_name:
           type:
-          - integer
+          - string
           - 'null'
-          format: int64
-          minimum: 0
-        id:
-          $ref: '#/components/schemas/BucketId'
-        max_file_bytes:
+        email:
+          type: string
+        file_count:
           type: integer
           format: int64
           minimum: 0
-        name:
+        handle:
           type: string
-        path_uniqueness:
-          type: boolean
-        project_id:
-          $ref: '#/components/schemas/ProjectId'
-        region:
+        home_path:
           type: string
-        updated_at:
-          type: string
-          format: date-time
-        version:
+        quota_bytes:
           type: integer
-          format: int32
-        visibility:
-          $ref: '#/components/schemas/Visibility'
-    BucketId:
-      type: string
-      description: Prefixed logical bucket identifier (`bkt_<uuidv7>`).
-      example: bkt_01950f4c-8d2a-7c3b-9e1f-2a3b4c5d6e7f
+          format: int64
+          minimum: 0
+        reserved_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        role:
+          $ref: '#/components/schemas/Role'
+        used_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        user_id:
+          $ref: '#/components/schemas/UserId'
     CacheStatsDto:
       type: object
       required:
@@ -1678,7 +1708,7 @@ components:
           minimum: 0
     ChecksumSource:
       type: string
-      description: Provenance of a file's SHA-256 checksum value.
+      description: Provenance of a file node's SHA-256 checksum value.
       enum:
       - client_declared
       - verified_async
@@ -1693,21 +1723,13 @@ components:
       type: object
       required:
       - name
-      - scopes
+      - permission
       properties:
-        allowed_bucket_ids:
-          type:
-          - array
-          - 'null'
-          items:
-            type: string
-          description: Omit or pass `["*"]` to allow all buckets in the project.
         allowed_prefixes:
-          type:
-          - array
-          - 'null'
+          type: array
           items:
             type: string
+          description: Optional directory prefix allowlist; empty means no extra restriction beyond owning user.
         environment:
           $ref: '#/components/schemas/ApiKeyEnvironment'
         expires_at:
@@ -1717,10 +1739,9 @@ components:
           format: date-time
         name:
           type: string
-        scopes:
-          type: array
-          items:
-            type: string
+        permission:
+          $ref: '#/components/schemas/Permission'
+          description: Must be `read` or `write`.
     CreateApiKeyResponse:
       type: object
       required:
@@ -1732,51 +1753,54 @@ components:
         secret:
           type: string
           description: Full plaintext secret (`fapi_{live|test}_{prefix}_{secret}`). Returned only once on creation.
-    CreateBucketRequest:
+    CreateDirectoryAclRequest:
       type: object
       required:
-      - name
+      - path_prefix
+      - subject_type
+      - permission
       properties:
-        allowed_mime_types:
-          type:
-          - array
-          - 'null'
-          items:
-            type: string
-        cors_origins:
-          type: array
-          items:
-            type: string
-        default_ttl_seconds:
-          type:
-          - integer
-          - 'null'
-          format: int64
-          minimum: 0
-        max_file_bytes:
-          type:
-          - integer
-          - 'null'
-          format: int64
-          minimum: 0
-        name:
+        path_prefix:
           type: string
-        path_uniqueness:
-          type: boolean
-        region:
-          type:
-          - string
-          - 'null'
-        visibility:
-          $ref: '#/components/schemas/Visibility'
+        permission:
+          $ref: '#/components/schemas/Permission'
+        subject_role:
+          oneOf:
+          - $ref: '#/components/schemas/Role'
+          - type: 'null'
+        subject_type:
+          $ref: '#/components/schemas/AclSubjectType'
+        subject_user_id:
+          oneOf:
+          - $ref: '#/components/schemas/UserId'
+          - type: 'null'
+    DeleteNodeResponse:
+      type: object
+      required:
+      - path
+      - deleted_nodes
+      - deleted_files
+      - status
+      properties:
+        deleted_files:
+          type: integer
+          format: int64
+          minimum: 0
+        deleted_nodes:
+          type: integer
+          format: int64
+          minimum: 0
+        path:
+          type: string
+        status:
+          $ref: '#/components/schemas/NodeStatus'
     DeletionReason:
       type: string
-      description: Unified reason why a file left active storage or never reached `ready`.
+      description: Reason a VFS node left active storage.
       enum:
       - user_deleted
+      - overwritten
       - expired
-      - upload_aborted
-      - upload_expired
       - policy_violation
       - quota_mismatch
     DeliveryMode:
@@ -1785,8 +1809,42 @@ components:
       enum:
       - cache
       - direct
+    DirectoryAclDto:
+      type: object
+      required:
+      - id
+      - path_prefix
+      - subject_type
+      - permission
+      - created_at
+      - updated_at
+      properties:
+        created_at:
+          type: string
+          format: date-time
+        id:
+          $ref: '#/components/schemas/AclId'
+        path_prefix:
+          type: string
+        permission:
+          $ref: '#/components/schemas/Permission'
+        subject_role:
+          oneOf:
+          - $ref: '#/components/schemas/Role'
+          - type: 'null'
+        subject_type:
+          $ref: '#/components/schemas/AclSubjectType'
+        subject_user_id:
+          oneOf:
+          - $ref: '#/components/schemas/UserId'
+          - type: 'null'
+        updated_at:
+          type: string
+          format: date-time
     DownloadUrlRequest:
       type: object
+      required:
+      - path
       properties:
         disposition:
           oneOf:
@@ -1796,6 +1854,8 @@ components:
           type:
           - string
           - 'null'
+        path:
+          type: string
         ttl_seconds:
           type:
           - integer
@@ -1834,25 +1894,40 @@ components:
           type: string
         message:
           type: string
-    FileDto:
+    FsListResponse:
+      type: object
+      required:
+      - path
+      - effective_permission
+      - data
+      - page
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/FsNodeDto'
+        effective_permission:
+          $ref: '#/components/schemas/Permission'
+        page:
+          $ref: '#/components/schemas/PageMeta'
+        path:
+          type: string
+    FsNodeDto:
       type: object
       required:
       - id
-      - project_id
-      - bucket_id
-      - filename
-      - content_type
+      - kind
+      - path
+      - name
+      - is_system
       - size_bytes
       - checksum_verified
       - metadata
       - status
       - version
-      - created_by_type
       - created_at
       - updated_at
       properties:
-        bucket_id:
-          $ref: '#/components/schemas/BucketId'
         checksum_sha256:
           type:
           - string
@@ -1864,17 +1939,12 @@ components:
         checksum_verified:
           type: boolean
         content_type:
-          type: string
-        created_at:
-          type: string
-          format: date-time
-        created_by_id:
           type:
           - string
           - 'null'
-          format: uuid
-        created_by_type:
-          $ref: '#/components/schemas/ActorType'
+        created_at:
+          type: string
+          format: date-time
         deleted_at:
           type:
           - string
@@ -1893,41 +1963,37 @@ components:
           - string
           - 'null'
           format: date-time
-        filename:
-          type: string
         id:
-          $ref: '#/components/schemas/FileId'
+          $ref: '#/components/schemas/NodeId'
+        is_system:
+          type: boolean
+        kind:
+          $ref: '#/components/schemas/NodeKind'
         metadata: {}
-        path:
+        name:
+          type: string
+        owner_user_id:
+          oneOf:
+          - $ref: '#/components/schemas/UserId'
+          - type: 'null'
+        parent_path:
           type:
           - string
           - 'null'
-        project_id:
-          $ref: '#/components/schemas/ProjectId'
+        path:
+          type: string
         size_bytes:
           type: integer
           format: int64
           minimum: 0
         status:
-          $ref: '#/components/schemas/FileStatus'
+          $ref: '#/components/schemas/NodeStatus'
         updated_at:
           type: string
           format: date-time
         version:
           type: integer
           format: int32
-    FileId:
-      type: string
-      description: Prefixed file identifier (`file_<uuidv7>`).
-      example: file_01950f4c-8d2a-7c3b-9e1f-2a3b4c5d6e7f
-    FileStatus:
-      type: string
-      description: Lifecycle status of a logical file record.
-      enum:
-      - pending
-      - ready
-      - deleting
-      - deleted
     JobDto:
       type: object
       required:
@@ -1985,6 +2051,49 @@ components:
       - running
       - done
       - dead
+    LogoutResponse:
+      type: object
+      properties:
+        end_session_url:
+          type:
+          - string
+          - 'null'
+    MkdirRequest:
+      type: object
+      required:
+      - path
+      properties:
+        path:
+          type: string
+    MoveNodeRequest:
+      type: object
+      required:
+      - from_path
+      - to_path
+      properties:
+        from_path:
+          type: string
+        overwrite:
+          type: boolean
+        to_path:
+          type: string
+    NodeId:
+      type: string
+      description: Prefixed virtual filesystem node identifier (`node_<uuidv7>`).
+      example: node_01950f4c-8d2a-7c3b-9e1f-2a3b4c5d6e7f
+    NodeKind:
+      type: string
+      description: Virtual filesystem node kind.
+      enum:
+      - dir
+      - file
+    NodeStatus:
+      type: string
+      description: Lifecycle status of a virtual filesystem node.
+      enum:
+      - active
+      - deleting
+      - deleted
     OidcConfigResponse:
       type: object
       required:
@@ -2028,26 +2137,20 @@ components:
             type: object
             required:
             - id
-            - project_id
+            - user_id
             - name
             - environment
             - prefix
-            - scopes
-            - allowed_bucket_ids
+            - permission
+            - allowed_prefixes
             - created_at
             - updated_at
             properties:
-              allowed_bucket_ids:
+              allowed_prefixes:
                 type: array
                 items:
                   type: string
-                description: '`["*"]` represents access to all buckets in the project (stored as SQL `NULL`).'
-              allowed_prefixes:
-                type:
-                - array
-                - 'null'
-                items:
-                  type: string
+                description: Empty array means no extra prefix restriction beyond the owning user's effective permission.
               created_at:
                 type: string
                 format: date-time
@@ -2067,22 +2170,20 @@ components:
                 format: date-time
               name:
                 type: string
+              permission:
+                $ref: '#/components/schemas/Permission'
               prefix:
                 type: string
-              project_id:
-                $ref: '#/components/schemas/ProjectId'
               revoked_at:
                 type:
                 - string
                 - 'null'
                 format: date-time
-              scopes:
-                type: array
-                items:
-                  type: string
               updated_at:
                 type: string
                 format: date-time
+              user_id:
+                $ref: '#/components/schemas/UserId'
         page:
           $ref: '#/components/schemas/PageMeta'
     PageResponse_AuditLogDto:
@@ -2101,6 +2202,7 @@ components:
             - actor_type
             - action
             - resource_type
+            - outcome
             - created_at
             properties:
               action:
@@ -2115,7 +2217,6 @@ components:
               created_at:
                 type: string
                 format: date-time
-              diff: {}
               id:
                 type: string
                 format: uuid
@@ -2123,10 +2224,9 @@ components:
                 type:
                 - string
                 - 'null'
-              project_id:
-                oneOf:
-                - $ref: '#/components/schemas/ProjectId'
-                - type: 'null'
+              metadata: {}
+              outcome:
+                $ref: '#/components/schemas/AuditOutcome'
               request_id:
                 type:
                 - string
@@ -2136,172 +2236,16 @@ components:
                 - string
                 - 'null'
                 format: uuid
+              resource_path:
+                type:
+                - string
+                - 'null'
               resource_type:
                 type: string
               user_agent:
                 type:
                 - string
                 - 'null'
-        page:
-          $ref: '#/components/schemas/PageMeta'
-    PageResponse_BucketDto:
-      type: object
-      description: Generic cursor-paginated response envelope.
-      required:
-      - data
-      - page
-      properties:
-        data:
-          type: array
-          items:
-            type: object
-            required:
-            - id
-            - project_id
-            - name
-            - region
-            - visibility
-            - max_file_bytes
-            - cors_origins
-            - path_uniqueness
-            - version
-            - created_at
-            - updated_at
-            properties:
-              allowed_mime_types:
-                type:
-                - array
-                - 'null'
-                items:
-                  type: string
-              cors_origins:
-                type: array
-                items:
-                  type: string
-              created_at:
-                type: string
-                format: date-time
-              default_ttl_seconds:
-                type:
-                - integer
-                - 'null'
-                format: int64
-                minimum: 0
-              id:
-                $ref: '#/components/schemas/BucketId'
-              max_file_bytes:
-                type: integer
-                format: int64
-                minimum: 0
-              name:
-                type: string
-              path_uniqueness:
-                type: boolean
-              project_id:
-                $ref: '#/components/schemas/ProjectId'
-              region:
-                type: string
-              updated_at:
-                type: string
-                format: date-time
-              version:
-                type: integer
-                format: int32
-              visibility:
-                $ref: '#/components/schemas/Visibility'
-        page:
-          $ref: '#/components/schemas/PageMeta'
-    PageResponse_FileDto:
-      type: object
-      description: Generic cursor-paginated response envelope.
-      required:
-      - data
-      - page
-      properties:
-        data:
-          type: array
-          items:
-            type: object
-            required:
-            - id
-            - project_id
-            - bucket_id
-            - filename
-            - content_type
-            - size_bytes
-            - checksum_verified
-            - metadata
-            - status
-            - version
-            - created_by_type
-            - created_at
-            - updated_at
-            properties:
-              bucket_id:
-                $ref: '#/components/schemas/BucketId'
-              checksum_sha256:
-                type:
-                - string
-                - 'null'
-              checksum_source:
-                oneOf:
-                - $ref: '#/components/schemas/ChecksumSource'
-                - type: 'null'
-              checksum_verified:
-                type: boolean
-              content_type:
-                type: string
-              created_at:
-                type: string
-                format: date-time
-              created_by_id:
-                type:
-                - string
-                - 'null'
-                format: uuid
-              created_by_type:
-                $ref: '#/components/schemas/ActorType'
-              deleted_at:
-                type:
-                - string
-                - 'null'
-                format: date-time
-              deletion_reason:
-                oneOf:
-                - $ref: '#/components/schemas/DeletionReason'
-                - type: 'null'
-              etag:
-                type:
-                - string
-                - 'null'
-              expires_at:
-                type:
-                - string
-                - 'null'
-                format: date-time
-              filename:
-                type: string
-              id:
-                $ref: '#/components/schemas/FileId'
-              metadata: {}
-              path:
-                type:
-                - string
-                - 'null'
-              project_id:
-                $ref: '#/components/schemas/ProjectId'
-              size_bytes:
-                type: integer
-                format: int64
-                minimum: 0
-              status:
-                $ref: '#/components/schemas/FileStatus'
-              updated_at:
-                type: string
-                format: date-time
-              version:
-                type: integer
-                format: int32
         page:
           $ref: '#/components/schemas/PageMeta'
     PageResponse_JobDto:
@@ -2364,85 +2308,122 @@ components:
                 format: date-time
         page:
           $ref: '#/components/schemas/PageMeta'
-    PatchApiKeyRequest:
+    PageResponse_UserDto:
+      type: object
+      description: Generic cursor-paginated response envelope.
+      required:
+      - data
+      - page
+      properties:
+        data:
+          type: array
+          items:
+            type: object
+            required:
+            - id
+            - email
+            - handle
+            - home_path
+            - role
+            - is_active
+            - email_verified
+            - quota_bytes
+            - used_bytes
+            - reserved_bytes
+            - file_count
+            - created_at
+            - updated_at
+            properties:
+              created_at:
+                type: string
+                format: date-time
+              display_name:
+                type:
+                - string
+                - 'null'
+              email:
+                type: string
+              email_verified:
+                type: boolean
+              file_count:
+                type: integer
+                format: int64
+                minimum: 0
+              handle:
+                type: string
+              home_path:
+                type: string
+              id:
+                $ref: '#/components/schemas/UserId'
+              is_active:
+                type: boolean
+              quota_bytes:
+                type: integer
+                format: int64
+                minimum: 0
+              reserved_bytes:
+                type: integer
+                format: int64
+                minimum: 0
+              role:
+                $ref: '#/components/schemas/Role'
+              updated_at:
+                type: string
+                format: date-time
+              used_bytes:
+                type: integer
+                format: int64
+                minimum: 0
+        page:
+          $ref: '#/components/schemas/PageMeta'
+    PatchUserRequest:
       type: object
       properties:
-        allowed_bucket_ids:
-          type:
-          - array
-          - 'null'
-          items:
-            type: string
-        allowed_prefixes:
-          type:
-          - array
-          - 'null'
-          items:
-            type: string
-        expires_at:
+        display_name:
           type:
           - string
           - 'null'
-          format: date-time
-        name:
-          type:
-          - string
-          - 'null'
-        scopes:
-          type:
-          - array
-          - 'null'
-          items:
-            type: string
-    PatchBucketRequest:
-      type: object
-      properties:
-        allowed_mime_types:
-          type:
-          - array
-          - 'null'
-          items:
-            type: string
-        cors_origins:
-          type:
-          - array
-          - 'null'
-          items:
-            type: string
-        default_ttl_seconds:
-          type:
-          - integer
-          - 'null'
-          format: int64
-          minimum: 0
-        max_file_bytes:
-          type:
-          - integer
-          - 'null'
-          format: int64
-          minimum: 0
-        path_uniqueness:
+        is_active:
           type:
           - boolean
           - 'null'
-    PatchFileRequest:
-      type: object
-      properties:
-        expires_at:
+        quota_bytes:
           type:
-          - string
+          - integer
           - 'null'
-          format: date-time
-        filename:
-          type:
-          - string
-          - 'null'
-        metadata: {}
-        visibility:
+          format: int64
+          minimum: 0
+        role:
           oneOf:
-          - $ref: '#/components/schemas/Visibility'
-            description: Disallowed in MVP; server responds with `422 Unprocessable Entity` if supplied.
+          - $ref: '#/components/schemas/Role'
           - type: 'null'
+    Permission:
+      type: string
+      description: Directory-level permission evaluated for VFS paths and API keys.
+      enum:
+      - none
+      - read
+      - write
+    PermissionCheckResponse:
+      type: object
+      required:
+      - user_id
+      - path
+      - effective_permission
+      - source
+      properties:
+        effective_permission:
+          $ref: '#/components/schemas/Permission'
+        matched_rule:
+          oneOf:
+          - $ref: '#/components/schemas/DirectoryAclDto'
+          - type: 'null'
+        path:
+          type: string
+        source:
+          type: string
+        user_id:
+          $ref: '#/components/schemas/UserId'
     ProblemDetails:
       type: object
       description: RFC 9457 Problem Details payload returned for all API errors (`application/problem+json`).
@@ -2481,49 +2462,22 @@ components:
           type: string
         type:
           type: string
-    ProjectId:
-      type: string
-      description: Prefixed project identifier (`proj_<uuidv7>`).
-      example: proj_01950f4c-8d2a-7c3b-9e1f-2a3b4c5d6e7f
-    QuotaUsageDto:
+    QuotaScopeDto:
       type: object
       required:
-      - project_id
+      - scope_key
       - quota_bytes
-      - quota_max_file_bytes
-      - max_concurrent_pending_uploads
       - used_bytes
       - reserved_bytes
       - file_count
       - reserved_file_count
-      - deleting_file_count
       - updated_at
       properties:
-        deleting_file_count:
-          type: integer
-          format: int64
-          minimum: 0
         file_count:
           type: integer
           format: int64
           minimum: 0
-        max_concurrent_pending_uploads:
-          type: integer
-          format: int32
-          minimum: 0
-        project_id:
-          $ref: '#/components/schemas/ProjectId'
         quota_bytes:
-          type: integer
-          format: int64
-          minimum: 0
-        quota_file_count:
-          type:
-          - integer
-          - 'null'
-          format: int64
-          minimum: 0
-        quota_max_file_bytes:
           type: integer
           format: int64
           minimum: 0
@@ -2535,6 +2489,8 @@ components:
           type: integer
           format: int64
           minimum: 0
+        scope_key:
+          type: string
         updated_at:
           type: string
           format: date-time
@@ -2544,12 +2500,10 @@ components:
           minimum: 0
     Role:
       type: string
-      description: Project membership RBAC role.
+      description: System-wide user role.
       enum:
-      - owner
       - admin
-      - developer
-      - viewer
+      - member
     UploadCompleteRequest:
       type: object
       properties:
@@ -2561,6 +2515,16 @@ components:
           type:
           - string
           - 'null'
+    UploadCompleteResponse:
+      type: object
+      required:
+      - node
+      - overwritten
+      properties:
+        node:
+          $ref: '#/components/schemas/FsNodeDto'
+        overwritten:
+          type: boolean
     UploadId:
       type: string
       description: Prefixed upload session identifier (`upl_<uuidv7>`).
@@ -2568,30 +2532,24 @@ components:
     UploadInitRequest:
       type: object
       required:
-      - bucket_id
-      - filename
-      - content_type
+      - path
       - size_bytes
       properties:
-        bucket_id:
-          $ref: '#/components/schemas/BucketId'
         checksum_sha256:
           type:
           - string
           - 'null'
         content_type:
-          type: string
-        filename:
-          type: string
-        metadata: {}
-        mode:
-          oneOf:
-          - $ref: '#/components/schemas/UploadMode'
-          - type: 'null'
-        path:
           type:
           - string
           - 'null'
+          description: Optional MIME type; inferred from `path` via `mime_guess` (fallback `application/octet-stream`).
+        metadata: {}
+        overwrite:
+          type: boolean
+          description: Defaults to `true` (atomically replaces an existing file at `path`).
+        path:
+          type: string
         size_bytes:
           type: integer
           format: int64
@@ -2606,14 +2564,20 @@ components:
       type: object
       required:
       - upload_id
-      - file_id
+      - target_path
+      - content_type
+      - overwrite
       - status
       - upload
       properties:
-        file_id:
-          $ref: '#/components/schemas/FileId'
+        content_type:
+          type: string
+        overwrite:
+          type: boolean
         status:
           $ref: '#/components/schemas/UploadStatus'
+        target_path:
+          type: string
         upload:
           $ref: '#/components/schemas/UploadInstruction'
         upload_id:
@@ -2633,7 +2597,7 @@ components:
             format: date-time
           headers:
             type: object
-            description: Headers the client MUST send on the PUT request (never includes Content-Length).
+            description: Headers the client MUST send on the PUT request (never includes `Content-Length`).
             additionalProperties:
               type: string
             propertyNames:
@@ -2646,44 +2610,14 @@ components:
             - single
           url:
             type: string
-      - type: object
-        required:
-        - part_size_bytes
-        - total_parts
-        - expires_at
-        - mode
-        properties:
-          expires_at:
-            type: string
-            format: date-time
-          mode:
-            type: string
-            enum:
-            - multipart
-          part_size_bytes:
-            type: integer
-            format: int64
-            minimum: 0
-          total_parts:
-            type: integer
-            format: int32
-            minimum: 0
-      description: Discriminated upload instruction returned by `POST /v1/uploads`.
-    UploadMode:
-      type: string
-      description: Upload ingestion strategy for an upload session.
-      enum:
-      - single
-      - multipart
-      - proxy
+      description: Discriminated upload instruction returned by `POST /v1/fs/uploads`.
     UploadSessionDto:
       type: object
       required:
       - id
-      - project_id
-      - bucket_id
-      - file_id
-      - mode
+      - user_id
+      - target_path
+      - overwrite
       - declared_size_bytes
       - declared_content_type
       - status
@@ -2691,8 +2625,6 @@ components:
       - created_at
       - updated_at
       properties:
-        bucket_id:
-          $ref: '#/components/schemas/BucketId'
         completed_at:
           type:
           - string
@@ -2701,6 +2633,10 @@ components:
         created_at:
           type: string
           format: date-time
+        declared_checksum_sha256:
+          type:
+          - string
+          - 'null'
         declared_content_type:
           type: string
         declared_size_bytes:
@@ -2710,19 +2646,29 @@ components:
         expires_at:
           type: string
           format: date-time
-        file_id:
-          $ref: '#/components/schemas/FileId'
         id:
           $ref: '#/components/schemas/UploadId'
-        mode:
-          $ref: '#/components/schemas/UploadMode'
-        project_id:
-          $ref: '#/components/schemas/ProjectId'
+        node_id:
+          oneOf:
+          - $ref: '#/components/schemas/NodeId'
+          - type: 'null'
+        overwrite:
+          type: boolean
         status:
           $ref: '#/components/schemas/UploadStatus'
+        target_path:
+          type: string
+        ttl_seconds:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          minimum: 0
         updated_at:
           type: string
           format: date-time
+        user_id:
+          $ref: '#/components/schemas/UserId'
     UploadStatus:
       type: string
       description: State machine status for an upload session.
@@ -2732,35 +2678,86 @@ components:
       - completed
       - aborted
       - expired
+    UserDto:
+      type: object
+      required:
+      - id
+      - email
+      - handle
+      - home_path
+      - role
+      - is_active
+      - email_verified
+      - quota_bytes
+      - used_bytes
+      - reserved_bytes
+      - file_count
+      - created_at
+      - updated_at
+      properties:
+        created_at:
+          type: string
+          format: date-time
+        display_name:
+          type:
+          - string
+          - 'null'
+        email:
+          type: string
+        email_verified:
+          type: boolean
+        file_count:
+          type: integer
+          format: int64
+          minimum: 0
+        handle:
+          type: string
+        home_path:
+          type: string
+        id:
+          $ref: '#/components/schemas/UserId'
+        is_active:
+          type: boolean
+        quota_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        reserved_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        role:
+          $ref: '#/components/schemas/Role'
+        updated_at:
+          type: string
+          format: date-time
+        used_bytes:
+          type: integer
+          format: int64
+          minimum: 0
     UserId:
       type: string
       description: Prefixed user identifier (`usr_<uuidv7>`).
       example: usr_01950f4c-8d2a-7c3b-9e1f-2a3b4c5d6e7f
-    Visibility:
-      type: string
-      description: Access visibility mode for a logical bucket.
-      enum:
-      - private
-      - public
   securitySchemes:
     adminSession:
       type: apiKey
       in: cookie
       name: file_api_session
-      description: HttpOnly admin console session cookie (mutating requests require X-CSRF-Token)
+      description: HttpOnly session cookie (mutating requests require X-CSRF-Token)
     apiKeyAuth:
       type: http
       scheme: bearer
       bearerFormat: fapi_{live|test}_{prefix}_{secret}
-      description: 'Scoped project API key passed via Authorization: Bearer'
+      description: 'User-owned API key passed via Authorization: Bearer'
 tags:
-- name: buckets
-  description: Logical bucket CRUD and upload policy configuration
+- name: auth
+  description: OIDC-only authentication and active user session endpoints
+- name: fs
+  description: Virtual filesystem directory, node, content, and download operations
 - name: uploads
   description: Direct Presigned PUT upload sessions via staging/
-- name: files
-  description: File metadata, proxy uploads, async deletion, and downloads
 - name: api-keys
-  description: Scoped machine API key management
+  description: User-owned API key management
 - name: admin
-  description: Internal admin console endpoints (session cookie + CSRF only)
+  description: Admin-only user, directory ACL, usage, audit, and job endpoints

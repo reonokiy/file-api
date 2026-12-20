@@ -1,6 +1,6 @@
 //! Runtime configuration loaded from environment variables.
 
-use api_types::{Role, Visibility};
+use api_types::Role;
 use cache::CacheConfig;
 use std::env;
 use std::path::PathBuf;
@@ -22,7 +22,7 @@ pub enum ConfigError {
     Invalid(String),
 }
 
-/// OpenID Connect (OIDC) provider configuration for admin console SSO login.
+/// OpenID Connect (OIDC) provider configuration (OIDC-only authentication).
 #[derive(Clone)]
 pub struct OidcConfig {
     pub issuer_url: String,
@@ -33,6 +33,7 @@ pub struct OidcConfig {
     pub scopes: String,
     pub admin_emails: Vec<String>,
     pub allowed_domains: Vec<String>,
+    pub allow_any_user: bool,
     pub default_role: Role,
     pub allow_unverified_email: bool,
     pub end_session_enabled: bool,
@@ -49,6 +50,7 @@ impl std::fmt::Debug for OidcConfig {
             .field("scopes", &self.scopes)
             .field("admin_emails", &self.admin_emails)
             .field("allowed_domains", &self.allowed_domains)
+            .field("allow_any_user", &self.allow_any_user)
             .field("default_role", &self.default_role)
             .field("allow_unverified_email", &self.allow_unverified_email)
             .field("end_session_enabled", &self.end_session_enabled)
@@ -56,7 +58,7 @@ impl std::fmt::Debug for OidcConfig {
     }
 }
 
-/// Complete application configuration matching `.env.example` and operational overrides.
+/// Complete application configuration for the single-bucket VFS server.
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     // Database
@@ -77,27 +79,24 @@ pub struct AppConfig {
     pub cors_allowed_origins: Vec<String>,
     pub session_ttl_secs: u64,
 
-    // OIDC Auth (Admin Console login is OIDC-only)
+    // OIDC Auth (OIDC-only for both admin and member users)
     pub oidc_provider_name: String,
     pub oidc: Option<OidcConfig>,
 
-    // Seed / Bootstrap defaults
+    // Seed / Bootstrap defaults & Quotas
     pub seed_admin_emails: Vec<String>,
-    pub seed_project_slug: String,
-    pub seed_project_name: String,
-    pub default_storage_bucket_ref: String,
-    pub seed_default_quota_bytes: i64,
-    pub seed_default_quota_max_file_bytes: i64,
+    pub system_quota_bytes: i64,
+    pub default_user_quota_bytes: i64,
+    pub max_concurrent_pending_uploads: i32,
 
-    // Object Storage (OpenDAL services::S3)
+    // Single Physical Object Storage Bucket (OpenDAL services::S3)
     pub s3_internal_endpoint: String,
     pub s3_public_endpoint: String,
     pub s3_region: String,
     pub s3_access_key_id: String,
     pub s3_secret_access_key: String,
     pub s3_force_path_style: bool,
-    pub s3_bucket_private: String,
-    pub s3_bucket_public: String,
+    pub s3_bucket: String,
     pub s3_timeout_secs: u64,
     pub s3_io_timeout_secs: u64,
     pub s3_max_retries: u32,
@@ -135,10 +134,8 @@ impl AppConfig {
             &["PUBLIC_API_BASE_URL", "PUBLIC_API_URL"],
             "http://localhost:8080",
         ));
-        let public_admin_base_url = trim_trailing_slash(env_or(
-            "PUBLIC_ADMIN_BASE_URL",
-            &public_api_base_url,
-        ));
+        let public_admin_base_url =
+            trim_trailing_slash(env_or("PUBLIC_ADMIN_BASE_URL", &public_api_base_url));
         let public_download_base_url = trim_trailing_slash(env_any(
             &["PUBLIC_DOWNLOAD_BASE_URL", "PUBLIC_DOWNLOAD_URL"],
             "http://localhost:8081",
@@ -148,7 +145,7 @@ impl AppConfig {
             "API_KEY_PEPPER",
             "dev-only-api-key-pepper-change-me-32bytes",
         );
-        // Keep session HMAC domain-separated even when SESSION_PEPPER is omitted (as in .env.example).
+        // Keep session HMAC domain-separated even when SESSION_PEPPER is omitted.
         let session_pepper = env_opt("SESSION_PEPPER")
             .unwrap_or_else(|| crate::crypto::derive_session_pepper_hex(&api_key_pepper));
         let download_signing_secret = env_or(
@@ -177,11 +174,12 @@ impl AppConfig {
             let client_secret = env_opt("OIDC_CLIENT_SECRET");
             let redirect_uri = env_or(
                 "OIDC_REDIRECT_URI",
-                &format!("{public_admin_base_url}/v1/admin/auth/oidc/callback"),
+                &format!("{public_admin_base_url}/v1/auth/oidc/callback"),
             );
             let scopes = env_or("OIDC_SCOPES", "openid email profile");
             let allowed_domains = parse_lower_list("OIDC_ALLOWED_DOMAINS");
-            let default_role_raw = env_or("OIDC_DEFAULT_ROLE", "viewer");
+            let allow_any_user = parse_bool("OIDC_ALLOW_ANY_USER", false)?;
+            let default_role_raw = env_or("OIDC_DEFAULT_ROLE", "member");
             let default_role = Role::from_str(&default_role_raw.trim().to_ascii_lowercase())
                 .map_err(|err| ConfigError::InvalidEnv {
                     name: "OIDC_DEFAULT_ROLE",
@@ -198,6 +196,7 @@ impl AppConfig {
                 scopes,
                 admin_emails: seed_admin_emails.clone(),
                 allowed_domains,
+                allow_any_user,
                 default_role,
                 allow_unverified_email,
                 end_session_enabled,
@@ -205,8 +204,6 @@ impl AppConfig {
         } else {
             None
         };
-        let seed_project_slug = env_or("SEED_PROJECT_SLUG", "default");
-        let seed_project_name = env_or("SEED_PROJECT_NAME", "Default Project");
 
         let s3_internal_endpoint = env_any(
             &["S3_INTERNAL_ENDPOINT", "STORAGE_INTERNAL_ENDPOINT"],
@@ -227,11 +224,10 @@ impl AppConfig {
             &["S3_FORCE_PATH_STYLE", "STORAGE_FORCE_PATH_STYLE"],
             true,
         )?;
-        let s3_bucket_private =
-            env_any(&["S3_BUCKET_PRIVATE", "DEFAULT_STORAGE_BUCKET_REF"], "file-api-dev");
-        let s3_bucket_public = env_or("S3_BUCKET_PUBLIC", &s3_bucket_private);
-        let default_storage_bucket_ref =
-            env_or("DEFAULT_STORAGE_BUCKET_REF", &s3_bucket_private);
+        let s3_bucket = env_any(
+            &["S3_BUCKET", "S3_BUCKET_PRIVATE", "DEFAULT_STORAGE_BUCKET_REF"],
+            "file-api-dev",
+        );
         let s3_timeout_secs = parse_num("S3_TIMEOUT_SECS", 15)?;
         let s3_io_timeout_secs = parse_num("S3_IO_TIMEOUT_SECS", 60)?;
         let s3_max_retries = parse_num("S3_MAX_RETRIES", 3)?;
@@ -250,12 +246,13 @@ impl AppConfig {
         let proxy_upload_enabled = parse_bool("PROXY_UPLOAD_ENABLED", true)?;
         let proxy_upload_max_bytes = parse_num("PROXY_UPLOAD_MAX_BYTES", 10_485_760)?;
 
-        let seed_default_quota_bytes =
-            parse_num("SEED_DEFAULT_QUOTA_BYTES", 100 * 1024 * 1024 * 1024_i64)?;
-        let seed_default_quota_max_file_bytes = parse_num(
-            "SEED_DEFAULT_QUOTA_MAX_FILE_BYTES",
-            i64::try_from(upload_max_single_bytes).unwrap_or(67_108_864),
+        let system_quota_bytes = parse_num_any(
+            &["SYSTEM_QUOTA_BYTES", "SEED_DEFAULT_QUOTA_BYTES"],
+            100 * 1024 * 1024 * 1024_i64,
         )?;
+        let default_user_quota_bytes =
+            parse_num("DEFAULT_USER_QUOTA_BYTES", 10 * 1024 * 1024 * 1024_i64)?;
+        let max_concurrent_pending_uploads = parse_num("MAX_CONCURRENT_PENDING_UPLOADS", 50)?;
 
         let worker_enabled = parse_bool("WORKER_ENABLED", true)?;
         let worker_concurrency = parse_num("WORKER_CONCURRENCY", 4)?;
@@ -277,19 +274,16 @@ impl AppConfig {
             oidc_provider_name,
             oidc,
             seed_admin_emails,
-            seed_project_slug,
-            seed_project_name,
-            default_storage_bucket_ref,
-            seed_default_quota_bytes,
-            seed_default_quota_max_file_bytes,
+            system_quota_bytes,
+            default_user_quota_bytes,
+            max_concurrent_pending_uploads,
             s3_internal_endpoint,
             s3_public_endpoint,
             s3_region,
             s3_access_key_id,
             s3_secret_access_key,
             s3_force_path_style,
-            s3_bucket_private,
-            s3_bucket_public,
+            s3_bucket,
             s3_timeout_secs,
             s3_io_timeout_secs,
             s3_max_retries,
@@ -316,7 +310,9 @@ impl AppConfig {
     /// Validates cross-field invariants.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.database_url.trim().is_empty() {
-            return Err(ConfigError::Invalid("DATABASE_URL must not be empty".to_owned()));
+            return Err(ConfigError::Invalid(
+                "DATABASE_URL must not be empty".to_owned(),
+            ));
         }
         if self.api_key_pepper.is_empty() {
             return Err(ConfigError::Invalid(
@@ -326,6 +322,26 @@ impl AppConfig {
         if self.download_signing_secret.is_empty() {
             return Err(ConfigError::Invalid(
                 "DOWNLOAD_SIGNING_SECRET must not be empty".to_owned(),
+            ));
+        }
+        if self.s3_bucket.trim().is_empty() {
+            return Err(ConfigError::Invalid(
+                "S3_BUCKET must not be empty".to_owned(),
+            ));
+        }
+        if self.system_quota_bytes < 0 {
+            return Err(ConfigError::Invalid(
+                "SYSTEM_QUOTA_BYTES must be >= 0".to_owned(),
+            ));
+        }
+        if self.default_user_quota_bytes < 0 {
+            return Err(ConfigError::Invalid(
+                "DEFAULT_USER_QUOTA_BYTES must be >= 0".to_owned(),
+            ));
+        }
+        if self.max_concurrent_pending_uploads <= 0 {
+            return Err(ConfigError::Invalid(
+                "MAX_CONCURRENT_PENDING_UPLOADS must be > 0".to_owned(),
             ));
         }
         if self.upload_max_single_bytes == 0 {
@@ -366,7 +382,7 @@ impl AppConfig {
             access_key_id: self.s3_access_key_id.clone(),
             secret_access_key: self.s3_secret_access_key.clone(),
             force_path_style: self.s3_force_path_style,
-            default_bucket: self.default_storage_bucket_ref.clone(),
+            default_bucket: self.s3_bucket.clone(),
             timeout_secs: self.s3_timeout_secs,
             io_timeout_secs: self.s3_io_timeout_secs,
             max_retries: self.s3_max_retries,
@@ -384,15 +400,6 @@ impl AppConfig {
             file_size_bytes: self.cache_file_size_bytes,
             direct_io: self.cache_direct_io,
             max_inflight_downloads: self.cache_max_inflight_downloads,
-        }
-    }
-
-    /// Returns the default physical storage bucket reference for a logical bucket visibility.
-    #[must_use]
-    pub fn resolve_bucket_ref(&self, visibility: Visibility) -> &str {
-        match visibility {
-            Visibility::Private => &self.s3_bucket_private,
-            Visibility::Public => &self.s3_bucket_public,
         }
     }
 
@@ -443,7 +450,7 @@ fn parse_bool(name: &'static str, default: bool) -> Result<bool, ConfigError> {
     parse_bool_value(name, &raw)
 }
 
-fn parse_bool_any(names: &[&'static str], default: bool) -> Result<bool, ConfigError> {
+fn parse_bool_any(names: &[&str], default: bool) -> Result<bool, ConfigError> {
     for name in names {
         if let Some(raw) = env_opt(name) {
             return parse_bool_value(name, &raw);
@@ -452,12 +459,12 @@ fn parse_bool_any(names: &[&'static str], default: bool) -> Result<bool, ConfigE
     Ok(default)
 }
 
-fn parse_bool_value(name: &'static str, raw: &str) -> Result<bool, ConfigError> {
+fn parse_bool_value(name: &str, raw: &str) -> Result<bool, ConfigError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" => Ok(true),
         "false" | "0" | "no" => Ok(false),
         _ => Err(ConfigError::InvalidEnv {
-            name,
+            name: leak_env_name(name),
             reason: format!("expected boolean, got '{raw}'"),
         }),
     }
@@ -475,6 +482,37 @@ where
         name,
         reason: err.to_string(),
     })
+}
+
+fn parse_num_any<T>(names: &[&'static str], default: T) -> Result<T, ConfigError>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    for name in names {
+        if let Some(raw) = env_opt(name) {
+            return raw.trim().parse::<T>().map_err(|err| ConfigError::InvalidEnv {
+                name,
+                reason: err.to_string(),
+            });
+        }
+    }
+    Ok(default)
+}
+
+fn leak_env_name(name: &str) -> &'static str {
+    match name {
+        "S3_FORCE_PATH_STYLE" => "S3_FORCE_PATH_STYLE",
+        "STORAGE_FORCE_PATH_STYLE" => "STORAGE_FORCE_PATH_STYLE",
+        "COOKIE_SECURE" => "COOKIE_SECURE",
+        "OIDC_ALLOW_ANY_USER" => "OIDC_ALLOW_ANY_USER",
+        "OIDC_ALLOW_UNVERIFIED_EMAIL" => "OIDC_ALLOW_UNVERIFIED_EMAIL",
+        "OIDC_END_SESSION_ENABLED" => "OIDC_END_SESSION_ENABLED",
+        "CACHE_DIRECT_IO" => "CACHE_DIRECT_IO",
+        "PROXY_UPLOAD_ENABLED" => "PROXY_UPLOAD_ENABLED",
+        "WORKER_ENABLED" => "WORKER_ENABLED",
+        _ => "ENV_VAR",
+    }
 }
 
 fn trim_trailing_slash(mut s: String) -> String {

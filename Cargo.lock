@@ -800,6 +800,7 @@ dependencies = [
  "hex",
  "hmac",
  "jsonwebtoken",
+ "mime_guess",
  "rand",
  "reqwest",
  "serde",
