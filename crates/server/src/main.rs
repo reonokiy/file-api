@@ -70,7 +70,7 @@ async fn main() -> Result<()> {
                 .context("seed default records")?;
             tracing::info!(
                 project_id = %result.project_id,
-                user_id = %result.user_id,
+                user_count = result.user_ids.len(),
                 bucket_id = ?result.bucket_id,
                 "seed completed"
             );
@@ -123,7 +123,7 @@ async fn serve() -> Result<()> {
             .context("seed defaults on boot")?;
         tracing::info!(
             project_id = %seeded.project_id,
-            user_id = %seeded.user_id,
+            user_count = seeded.user_ids.len(),
             bucket_id = ?seeded.bucket_id,
             "bootstrap seed ensured"
         );
@@ -305,13 +305,13 @@ fn should_seed_on_boot() -> bool {
     if env_flag("SEED_ON_BOOT", false) {
         return true;
     }
-    let has_seed_email = std::env::var("SEED_ADMIN_EMAIL")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty());
-    let has_seed_password = std::env::var("SEED_ADMIN_PASSWORD")
-        .ok()
-        .is_some_and(|v| !v.is_empty());
-    has_seed_email && has_seed_password
+    ["OIDC_ADMIN_EMAILS", "ADMIN_BOOTSTRAP_EMAIL", "SEED_ADMIN_EMAIL"]
+        .iter()
+        .any(|name| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+        })
 }
 
 fn env_flag(name: &str, default: bool) -> bool {

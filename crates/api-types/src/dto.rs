@@ -319,9 +319,16 @@ pub struct AdminUsageResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct AdminLoginRequest {
-    pub email: String,
-    pub password: String,
+pub struct OidcConfigResponse {
+    pub enabled: bool,
+    pub provider_name: String,
+    pub authorize_url: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AdminLogoutResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_session_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

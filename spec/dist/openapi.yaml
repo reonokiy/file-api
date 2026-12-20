@@ -64,53 +64,19 @@ paths:
       security:
       - adminSession: []
       x-audience: internal
-  /v1/admin/auth/login:
-    post:
-      tags:
-      - admin
-      summary: Authenticate with email and password to start an HttpOnly admin session.
-      operationId: adminLogin
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/AdminLoginRequest'
-        required: true
-      responses:
-        '200':
-          description: Authenticated admin session
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AdminMeResponse'
-        '400':
-          description: Malformed request
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '401':
-          description: Invalid credentials
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-        '403':
-          description: No project membership
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/ProblemDetails'
-      x-audience: internal
   /v1/admin/auth/logout:
     post:
       tags:
       - admin
-      summary: Revoke the active admin session and clear the session cookie.
+      summary: Revoke the active admin session, clear the session cookie, and optionally return the IdP end-session URL.
       operationId: adminLogout
       responses:
-        '204':
+        '200':
           description: Logged out
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminLogoutResponse'
         '401':
           description: Unauthorized
           content:
@@ -125,6 +91,79 @@ paths:
                 $ref: '#/components/schemas/ProblemDetails'
       security:
       - adminSession: []
+      x-audience: internal
+  /v1/admin/auth/oidc/callback:
+    get:
+      tags:
+      - admin
+      summary: Complete the OIDC Authorization Code callback, issue an HttpOnly session cookie, and redirect back to Admin UI.
+      operationId: adminOidcCallback
+      parameters:
+      - name: code
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: state
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: error
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: error_description
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '302':
+          description: Redirect back to Admin UI (success or ?error=<code>)
+      x-audience: internal
+  /v1/admin/auth/oidc/config:
+    get:
+      tags:
+      - admin
+      summary: Return public OIDC login button metadata (whether enabled, provider name, authorize URL).
+      operationId: adminOidcConfig
+      responses:
+        '200':
+          description: OIDC login configuration
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OidcConfigResponse'
+      x-audience: internal
+  /v1/admin/auth/oidc/start:
+    get:
+      tags:
+      - admin
+      summary: Begin OIDC Authorization Code + PKCE (`S256`) login and redirect the browser to the IdP.
+      operationId: adminOidcStart
+      parameters:
+      - name: redirect
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '302':
+          description: Redirect to OIDC identity provider
+        '502':
+          description: Upstream IdP discovery error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
+        '503':
+          description: OIDC not configured
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
       x-audience: internal
   /v1/admin/jobs:
     get:
@@ -1375,16 +1414,13 @@ components:
       - api_key
       - client_token
       - system
-    AdminLoginRequest:
+    AdminLogoutResponse:
       type: object
-      required:
-      - email
-      - password
       properties:
-        email:
-          type: string
-        password:
-          type: string
+        end_session_url:
+          type:
+          - string
+          - 'null'
     AdminMeResponse:
       type: object
       required:
@@ -1949,6 +1985,19 @@ components:
       - running
       - done
       - dead
+    OidcConfigResponse:
+      type: object
+      required:
+      - enabled
+      - provider_name
+      - authorize_url
+      properties:
+        authorize_url:
+          type: string
+        enabled:
+          type: boolean
+        provider_name:
+          type: string
     PageMeta:
       type: object
       description: Cursor pagination metadata returned on list endpoints.

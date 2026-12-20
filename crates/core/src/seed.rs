@@ -1,7 +1,6 @@
-//! Idempotent bootstrap seeding for default project, quota row, owner admin user, and bucket.
+//! Idempotent bootstrap seeding for default project, quota row, owner admin users, and bucket.
 
 use crate::config::AppConfig;
-use crate::crypto::hash_password;
 use crate::db_err::{map_db_err, u64_to_i64};
 use crate::quota::QuotaService;
 use api_types::{AppError, BucketId, ProjectId, Role, UserId};
@@ -12,26 +11,13 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeedResult {
     pub project_id: ProjectId,
-    pub user_id: UserId,
+    pub user_ids: Vec<UserId>,
     pub bucket_id: Option<BucketId>,
 }
 
-/// Idempotently seeds the default project, zero-initialized `quota_usage`, bootstrap admin user,
-/// `project_members(owner)` link, and optional default logical bucket (`default`).
+/// Idempotently seeds the default project, zero-initialized `quota_usage`, passwordless
+/// bootstrap owner users (linked on first OIDC login by verified email), and optional default bucket.
 pub async fn seed_defaults(pool: &PgPool, config: &AppConfig) -> Result<SeedResult, AppError> {
-    let email = config.admin_bootstrap_email.trim().to_ascii_lowercase();
-    let password = config.admin_bootstrap_password.clone();
-    if email.is_empty() || password.is_empty() {
-        return Err(AppError::bad_request(
-            "admin bootstrap email and password must not be empty",
-        ));
-    }
-
-    let password_hash = tokio::task::spawn_blocking(move || hash_password(&password))
-        .await
-        .map_err(|e| AppError::internal(format!("password hashing task failed: {e}")))?
-        .map_err(|e| AppError::internal(e.to_string()))?;
-
     let mut tx = pool
         .begin()
         .await
@@ -60,39 +46,45 @@ pub async fn seed_defaults(pool: &PgPool, config: &AppConfig) -> Result<SeedResu
         .ensure_project_row(&mut tx, project_uuid)
         .await?;
 
-    // 3. Default admin user (does not overwrite existing password hash on re-seed)
-    let user_uuid: Uuid = sqlx::query_scalar(
-        r#"
-        INSERT INTO users (id, email, password_hash, display_name, is_active)
-        VALUES ($1, $2, $3, $4, true)
-        ON CONFLICT (email) DO UPDATE SET email = EXCLUDED.email
-        RETURNING id
-        "#,
-    )
-    .bind(Uuid::now_v7())
-    .bind(&email)
-    .bind(&password_hash)
-    .bind("Administrator")
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| map_db_err(e, "seed admin user"))?;
+    // 3. Passwordless pre-authorized admin users (bound to OIDC subject on first verified login)
+    let mut user_ids = Vec::with_capacity(config.seed_admin_emails.len());
+    for raw_email in &config.seed_admin_emails {
+        let email = raw_email.trim().to_ascii_lowercase();
+        if email.is_empty() {
+            continue;
+        }
+        let user_uuid: Uuid = sqlx::query_scalar(
+            r#"
+            INSERT INTO users (id, email, display_name, is_active)
+            VALUES ($1, $2, NULL, true)
+            ON CONFLICT (email) DO UPDATE SET email = EXCLUDED.email
+            RETURNING id
+            "#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(&email)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e, "seed admin user"))?;
 
-    // 4. Owner membership
-    sqlx::query(
-        r#"
-        INSERT INTO project_members (project_id, user_id, role)
-        VALUES ($1, $2, $3)
-        ON CONFLICT (project_id, user_id) DO NOTHING
-        "#,
-    )
-    .bind(project_uuid)
-    .bind(user_uuid)
-    .bind(Role::Owner.as_str())
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| map_db_err(e, "seed owner membership"))?;
+        sqlx::query(
+            r#"
+            INSERT INTO project_members (project_id, user_id, role)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (project_id, user_id) DO NOTHING
+            "#,
+        )
+        .bind(project_uuid)
+        .bind(user_uuid)
+        .bind(Role::Owner.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e, "seed owner membership"))?;
 
-    // 5. Optional default logical bucket
+        user_ids.push(UserId::from_uuid(user_uuid));
+    }
+
+    // 4. Optional default logical bucket
     let bucket_id = if !config.default_storage_bucket_ref.trim().is_empty() {
         let max_file_bytes = u64_to_i64(config.upload_max_single_bytes, "upload_max_single_bytes")?;
         let bucket_uuid: Uuid = sqlx::query_scalar(
@@ -126,7 +118,7 @@ pub async fn seed_defaults(pool: &PgPool, config: &AppConfig) -> Result<SeedResu
 
     Ok(SeedResult {
         project_id: ProjectId::from_uuid(project_uuid),
-        user_id: UserId::from_uuid(user_uuid),
+        user_ids,
         bucket_id,
     })
 }

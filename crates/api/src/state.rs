@@ -3,7 +3,7 @@
 use cache::SmallFileCache;
 use file_api_core::{
     AdminDashboardService, ApiKeyService, AppConfig, AuditService, AuthService, BucketService,
-    DownloadUrlSigner, FileService, IdempotencyService, QuotaService, UploadService,
+    DownloadUrlSigner, FileService, IdempotencyService, OidcService, QuotaService, UploadService,
 };
 use prometheus_client::registry::Registry;
 use sqlx::PgPool;
@@ -14,6 +14,8 @@ use tokio::sync::RwLock;
 
 /// Session cookie name for human Admin Console authentication.
 pub const SESSION_COOKIE_NAME: &str = "file_api_session";
+/// Login-CSRF binding cookie scoped strictly to `/v1/admin/auth/oidc`.
+pub const OIDC_BIND_COOKIE_NAME: &str = "file_api_oidc_bind";
 /// CSRF header required on mutating cookie-authenticated requests.
 pub const CSRF_HEADER_NAME: &str = "x-csrf-token";
 /// Client-supplied idempotency key header.
@@ -42,6 +44,7 @@ pub struct AppState {
     pub storage: Arc<dyn ObjectStorage>,
     pub cache: Arc<dyn SmallFileCache>,
     pub auth: AuthService,
+    pub oidc: OidcService,
     pub api_keys: ApiKeyService,
     pub buckets: BucketService,
     pub uploads: UploadService,
@@ -84,6 +87,15 @@ impl AppState {
             config.session_pepper.as_bytes(),
             config.session_ttl(),
         );
+        let oidc = OidcService::new(
+            pool.clone(),
+            auth.clone(),
+            config.oidc.clone(),
+            config.oidc_provider_name.clone(),
+            config.session_pepper.as_bytes(),
+            config.seed_project_slug.clone(),
+            config.seed_project_name.clone(),
+        );
         let api_keys = ApiKeyService::new(pool.clone(), config.api_key_pepper.as_bytes());
         let buckets = BucketService::new(
             pool.clone(),
@@ -119,6 +131,7 @@ impl AppState {
             storage,
             cache,
             auth,
+            oidc,
             api_keys,
             buckets,
             uploads,

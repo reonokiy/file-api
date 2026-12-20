@@ -1,8 +1,10 @@
-import { useState, type FormEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { HardDrive, Loader2, Moon, Sun } from 'lucide-react';
-import { useAuth } from '@/context/AuthContext';
+import { useEffect, useState } from 'react';
+import { useLocation } from 'react-router-dom';
+import { AlertCircle, HardDrive, Info, LogIn, Moon, ShieldCheck, Sun } from 'lucide-react';
+import { getOidcConfig } from '@/api/endpoints';
+import type { OidcConfigResponse } from '@/api/types';
 import { useTheme } from '@/context/ThemeContext';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import {
   Card,
@@ -11,32 +13,76 @@ import {
   CardHeader,
   CardTitle,
 } from '@/components/ui/card';
-import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
-import { ProblemBanner } from '@/components/ProblemBanner';
+import { Skeleton } from '@/components/ui/skeleton';
+
+const OIDC_ERROR_MESSAGES: Record<string, { title: string; description: string }> = {
+  access_denied: {
+    title: 'Access denied',
+    description:
+      'Your identity was verified, but this account is not authorized to access this admin console.',
+  },
+  invalid_state: {
+    title: 'Sign-in session expired',
+    description:
+      'The OIDC state or browser binding cookie was missing, expired, or already used. Please try again.',
+  },
+  idp_error: {
+    title: 'Identity provider error',
+    description: 'The identity provider canceled or rejected the sign-in request.',
+  },
+  auth_failed: {
+    title: 'Authentication failed',
+    description: 'Could not verify the OIDC token returned by your identity provider.',
+  },
+};
 
 export function LoginPage() {
-  const { login } = useAuth();
   const { theme, toggleTheme } = useTheme();
-  const navigate = useNavigate();
+  const location = useLocation();
 
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<unknown>(null);
+  const [config, setConfig] = useState<OidcConfigResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setSubmitting(true);
-    try {
-      await login({ email: email.trim(), password });
-      navigate('/', { replace: true });
-    } catch (err) {
-      setError(err);
-    } finally {
-      setSubmitting(false);
-    }
+  const searchParams = new URLSearchParams(location.search);
+  const errorKey = searchParams.get('error');
+  const oidcError = errorKey
+    ? (OIDC_ERROR_MESSAGES[errorKey] ?? {
+        title: 'Sign-in error',
+        description: `Authentication could not be completed (${errorKey}).`,
+      })
+    : null;
+
+  const stateFrom = (location.state as { from?: { pathname?: string; search?: string } } | null)
+    ?.from;
+  const redirectTarget =
+    stateFrom?.pathname && stateFrom.pathname !== '/login'
+      ? `${stateFrom.pathname}${stateFrom.search ?? ''}`
+      : '/';
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setLoadError(null);
+    getOidcConfig()
+      .then((res) => {
+        if (active) setConfig(res);
+      })
+      .catch(() => {
+        if (active) setLoadError('Unable to reach the control plane to load SSO settings.');
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleStartOidc = () => {
+    if (!config?.enabled) return;
+    const url = `${config.authorize_url}?redirect=${encodeURIComponent(redirectTarget)}`;
+    window.location.assign(url);
   };
 
   return (
@@ -68,51 +114,67 @@ export function LoginPage() {
 
         <Card>
           <CardHeader>
-            <CardTitle className="text-base">Sign in</CardTitle>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <ShieldCheck className="size-4 text-primary" />
+              Single Sign-On
+            </CardTitle>
             <CardDescription>
-              Use your administrator credentials to establish an HttpOnly session.
+              Sign in with your organization&apos;s OpenID Connect identity provider.
             </CardDescription>
           </CardHeader>
-          <CardContent>
-            <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
-              {error != null && <ProblemBanner error={error} />}
+          <CardContent className="space-y-4">
+            {oidcError && (
+              <Alert variant="destructive">
+                <AlertCircle className="size-4" />
+                <AlertTitle>{oidcError.title}</AlertTitle>
+                <AlertDescription>{oidcError.description}</AlertDescription>
+              </Alert>
+            )}
 
-              <div className="space-y-1.5">
-                <Label htmlFor="login-email">Email</Label>
-                <Input
-                  id="login-email"
-                  type="email"
-                  autoComplete="email"
-                  placeholder="admin@example.com"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  required
-                />
-              </div>
+            {loadError && (
+              <Alert variant="destructive">
+                <AlertCircle className="size-4" />
+                <AlertTitle>Configuration unavailable</AlertTitle>
+                <AlertDescription>{loadError}</AlertDescription>
+              </Alert>
+            )}
 
-              <div className="space-y-1.5">
-                <Label htmlFor="login-password">Password</Label>
-                <Input
-                  id="login-password"
-                  type="password"
-                  autoComplete="current-password"
-                  placeholder="••••••••"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  required
-                />
-              </div>
-
-              <Button type="submit" className="w-full" disabled={submitting}>
-                {submitting && <Loader2 className="size-4 animate-spin" />}
-                Sign in
+            {loading ? (
+              <Skeleton className="h-10 w-full rounded-md" />
+            ) : config && !config.enabled ? (
+              <>
+                <Alert>
+                  <Info className="size-4" />
+                  <AlertTitle>OIDC is not configured</AlertTitle>
+                  <AlertDescription>
+                    Set <code className="font-mono text-xs">OIDC_ISSUER_URL</code>,{' '}
+                    <code className="font-mono text-xs">OIDC_CLIENT_ID</code>, and{' '}
+                    <code className="font-mono text-xs">OIDC_ADMIN_EMAILS</code> on the server to
+                    enable sign-in.
+                  </AlertDescription>
+                </Alert>
+                <Button type="button" className="w-full" disabled>
+                  <LogIn className="size-4" />
+                  Continue with {config.provider_name}
+                </Button>
+              </>
+            ) : (
+              <Button
+                type="button"
+                className="w-full"
+                onClick={handleStartOidc}
+                disabled={!config?.enabled}
+              >
+                <LogIn className="size-4" />
+                Continue with {config?.provider_name ?? 'SSO'}
               </Button>
-            </form>
+            )}
           </CardContent>
         </Card>
 
         <p className="text-center text-xs text-muted-foreground">
-          Protected with HttpOnly session cookie + <code className="font-mono">X-CSRF-Token</code>
+          Protected with OIDC PKCE + HttpOnly session +{' '}
+          <code className="font-mono">X-CSRF-Token</code>
         </p>
       </div>
     </div>

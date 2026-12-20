@@ -44,6 +44,7 @@ mod tests {
             api_addr: "127.0.0.1:0".to_owned(),
             download_addr: "127.0.0.1:0".to_owned(),
             public_api_base_url: "http://localhost:8080".to_owned(),
+            public_admin_base_url: "http://localhost:5173".to_owned(),
             public_download_base_url: "http://localhost:8081".to_owned(),
             api_key_pepper: "test-api-key-pepper-0123456789abcdef".to_owned(),
             session_pepper: "test-session-pepper-0123456789abcdef".to_owned(),
@@ -51,8 +52,9 @@ mod tests {
             cookie_secure: false,
             cors_allowed_origins: vec!["http://localhost:5173".to_owned()],
             session_ttl_secs: 3600,
-            admin_bootstrap_email: "admin@example.com".to_owned(),
-            admin_bootstrap_password: "dev-password".to_owned(),
+            oidc_provider_name: "SSO".to_owned(),
+            oidc: None,
+            seed_admin_emails: vec!["admin@example.com".to_owned()],
             seed_project_slug: "default".to_owned(),
             seed_project_name: "Default".to_owned(),
             default_storage_bucket_ref: "file-api-dev".to_owned(),
@@ -143,6 +145,22 @@ mod tests {
         assert!(doc["paths"]["/v1/files/{file_id}/download-url"]["post"].is_object());
         assert!(doc["paths"]["/v1/files/{file_id}/content"]["get"].is_object());
         assert!(doc["paths"]["/v1/admin/usage"]["get"].is_object());
+        assert!(doc["paths"]["/v1/admin/auth/login"].is_null());
+        assert!(doc["paths"]["/v1/admin/auth/oidc/config"]["get"].is_object());
+        assert!(doc["paths"]["/v1/admin/auth/oidc/start"]["get"].is_object());
+        assert!(doc["paths"]["/v1/admin/auth/oidc/callback"]["get"].is_object());
+        assert_eq!(
+            doc["paths"]["/v1/admin/auth/oidc/config"]["get"]["x-audience"],
+            "internal"
+        );
+        assert_eq!(
+            doc["paths"]["/v1/admin/auth/oidc/start"]["get"]["x-audience"],
+            "internal"
+        );
+        assert_eq!(
+            doc["paths"]["/v1/admin/auth/oidc/callback"]["get"]["x-audience"],
+            "internal"
+        );
         assert!(doc["paths"]["/health/live"].is_null());
         assert!(doc["components"]["schemas"]["ProblemDetails"].is_object());
         assert!(doc["components"]["securitySchemes"]["apiKeyAuth"].is_object());
@@ -226,6 +244,53 @@ mod tests {
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(problem["code"], "admin_session_required");
+    }
+
+    #[tokio::test]
+    async fn oidc_endpoints_report_disabled_and_remove_password_login() {
+        let app = api_router(test_state());
+
+        let cfg_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/admin/auth/oidc/config")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cfg_resp.status(), StatusCode::OK);
+        let cfg_body = cfg_resp.into_body().collect().await.unwrap().to_bytes();
+        let cfg_json: serde_json::Value = serde_json::from_slice(&cfg_body).unwrap();
+        assert_eq!(cfg_json["enabled"], false);
+        assert_eq!(cfg_json["provider_name"], "SSO");
+        assert_eq!(cfg_json["authorize_url"], "/v1/admin/auth/oidc/start");
+
+        let start_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/admin/auth/oidc/start")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let login_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/admin/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"email":"a@b.com","password":"pw"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

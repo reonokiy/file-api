@@ -316,9 +316,14 @@ export interface AdminUsageResponse {
   active_api_key_count: number;
 }
 
-export interface AdminLoginRequest {
-  email: string;
-  password: string;
+export interface OidcConfigResponse {
+  enabled: boolean;
+  provider_name: string;
+  authorize_url: string;
+}
+
+export interface AdminLogoutResponse {
+  end_session_url?: string;
 }
 
 export interface AdminMeResponse {

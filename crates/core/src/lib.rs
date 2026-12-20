@@ -11,6 +11,7 @@ pub mod db_err;
 pub mod files;
 pub mod idempotency;
 pub mod jobs_enqueue;
+pub mod oidc;
 pub mod quota;
 pub mod seed;
 pub mod uploads;
@@ -23,15 +24,15 @@ pub use auth::{
 };
 pub use buckets::{validate_bucket_name, BucketRecord, BucketService};
 pub use cache;
-pub use config::{AppConfig, ConfigError};
+pub use config::{AppConfig, ConfigError, OidcConfig};
 pub use crypto::{
     build_content_disposition, constant_time_eq, derive_session_pepper_hex, effective_disposition,
     format_bucket_etag, format_file_etag, generate_api_key, generate_opaque_token,
-    hash_api_key_secret, hash_password, hash_session_token, hmac_sha256, is_safe_inline_mime,
-    mime_compatible, mime_matches_allowlist, normalize_mime_essence, normalize_object_path,
-    normalize_prefix, normalize_sha256_hex, parse_api_key, path_matches_prefix, random_base62,
-    sanitize_filename, sha256_bytes, sha256_hex, strong_etag_matches, verify_api_key_secret,
-    verify_csrf_token, verify_password, weak_etag_matches, CryptoError, DownloadUrlSigner,
+    hash_api_key_secret, hash_session_token, hmac_sha256, is_safe_inline_mime, mime_compatible,
+    mime_matches_allowlist, normalize_mime_essence, normalize_object_path, normalize_prefix,
+    normalize_sha256_hex, parse_api_key, path_matches_prefix, pkce_s256_challenge, random_base62,
+    sanitize_filename, sanitize_login_redirect, sha256_bytes, sha256_hex, strong_etag_matches,
+    verify_api_key_secret, verify_csrf_token, weak_etag_matches, CryptoError, DownloadUrlSigner,
     FileCursor, GeneratedApiKey, ParsedApiKey, SignedDownloadParams,
 };
 pub use files::{FileListParams, FileService, ResolvedFile};
@@ -41,6 +42,7 @@ pub use jobs_enqueue::{
     StagingCleanupPayload, DEFAULT_MAX_ATTEMPTS, JOB_FILE_EXPIRE_TTL, JOB_FILE_HARD_DELETE,
     JOB_MAINTENANCE_PRUNE, JOB_STAGING_CLEANUP, JOB_UPLOAD_CLEANUP_EXPIRED, NOTIFY_CHANNEL,
 };
+pub use oidc::{OidcCallbackResult, OidcService, OidcStartResult};
 pub use quota::{QuotaService, ReserveQuotaParams, PENDING_UPLOADS_RETRY_AFTER_SECS};
 pub use seed::{seed_defaults, SeedResult};
 pub use storage;
@@ -54,12 +56,154 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn argon2id_password_round_trip_and_reject_wrong() {
-        let hash = hash_password("correct-horse-battery-staple").unwrap();
-        assert!(hash.starts_with("$argon2id$"));
-        assert!(verify_password("correct-horse-battery-staple", &hash));
-        assert!(!verify_password("wrong-password", &hash));
-        assert!(!verify_password("anything", "not-a-valid-phc-string"));
+    fn pkce_s256_matches_rfc7636_appendix_b() {
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        assert_eq!(
+            pkce_s256_challenge(verifier),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+
+    #[test]
+    fn sanitize_login_redirect_blocks_open_redirects() {
+        assert_eq!(sanitize_login_redirect(Some("/files?bucket=a")), "/files?bucket=a");
+        assert_eq!(sanitize_login_redirect(Some("/")), "/");
+        assert_eq!(sanitize_login_redirect(None), "/");
+        assert_eq!(sanitize_login_redirect(Some("")), "/");
+        assert_eq!(sanitize_login_redirect(Some("//evil.com")), "/");
+        assert_eq!(sanitize_login_redirect(Some("https://evil.com")), "/");
+        assert_eq!(sanitize_login_redirect(Some("/\\evil.com")), "/");
+        assert_eq!(sanitize_login_redirect(Some("/ok\r\nSet-Cookie: bad")), "/");
+    }
+
+    #[test]
+    fn oidc_jwt_verification_checks_signature_nonce_aud_iss_and_alg_none() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use jsonwebtoken::jwk::{Jwk, JwkSet};
+        use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+
+        // Generate a throwaway Ed25519 key via openssl if available, else skip?
+        // Actually `openssl` is standard on Linux; let's assert keygen succeeds.
+        let priv_der = std::process::Command::new("openssl")
+            .args(["genpkey", "-algorithm", "ED25519", "-outform", "DER"])
+            .output()
+            .expect("openssl genpkey");
+        assert!(priv_der.status.success(), "openssl genpkey failed");
+
+        let mut pub_cmd = std::process::Command::new("openssl")
+            .args(["pkey", "-inform", "DER", "-pubout", "-outform", "DER"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("openssl pkey");
+        {
+            use std::io::Write;
+            pub_cmd.stdin.as_mut().unwrap().write_all(&priv_der.stdout).unwrap();
+        }
+        let pub_der = pub_cmd.wait_with_output().expect("openssl pkey output");
+        assert!(pub_der.status.success(), "openssl pubout failed");
+        // SubjectPublicKeyInfo for Ed25519 ends with the 32-byte raw public key.
+        let raw_pub = &pub_der.stdout[pub_der.stdout.len() - 32..];
+        let x_b64 = URL_SAFE_NO_PAD.encode(raw_pub);
+
+        let jwk: Jwk = serde_json::from_value(serde_json::json!({
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "kid": "test-key-1",
+            "use": "sig",
+            "alg": "EdDSA",
+            "x": x_b64
+        }))
+        .unwrap();
+        let jwks = JwkSet { keys: vec![jwk] };
+        let enc_key = EncodingKey::from_ed_der(&priv_der.stdout);
+
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.kid = Some("test-key-1".to_owned());
+        let exp = (Utc::now().timestamp() + 300) as usize;
+
+        let valid_claims = serde_json::json!({
+            "iss": "https://idp.example.com",
+            "sub": "user-sub-1",
+            "aud": "file-api-client",
+            "nonce": "nonce-123",
+            "email": "Admin@Example.com",
+            "email_verified": true,
+            "name": "Ada Lovelace",
+            "exp": exp,
+        });
+        let token = encode(&header, &valid_claims, &enc_key).unwrap();
+        let (sub, email, verified, name) = OidcService::verify_id_token_with_jwks(
+            &token,
+            &jwks,
+            "https://idp.example.com",
+            "file-api-client",
+            "nonce-123",
+        )
+        .unwrap();
+        assert_eq!(sub, "user-sub-1");
+        assert_eq!(email.as_deref(), Some("admin@example.com"));
+        assert!(verified);
+        assert_eq!(name.as_deref(), Some("Ada Lovelace"));
+
+        // Wrong nonce
+        assert!(OidcService::verify_id_token_with_jwks(
+            &token,
+            &jwks,
+            "https://idp.example.com",
+            "file-api-client",
+            "wrong-nonce",
+        )
+        .is_err());
+
+        // Wrong audience
+        assert!(OidcService::verify_id_token_with_jwks(
+            &token,
+            &jwks,
+            "https://idp.example.com",
+            "other-client",
+            "nonce-123",
+        )
+        .is_err());
+
+        // Wrong issuer
+        assert!(OidcService::verify_id_token_with_jwks(
+            &token,
+            &jwks,
+            "https://evil-idp.example.com",
+            "file-api-client",
+            "nonce-123",
+        )
+        .is_err());
+
+        // Tampered payload/signature
+        let mut bad_token = token.clone();
+        bad_token.pop();
+        bad_token.push(if token.ends_with('A') { 'B' } else { 'A' });
+        assert!(OidcService::verify_id_token_with_jwks(
+            &bad_token,
+            &jwks,
+            "https://idp.example.com",
+            "file-api-client",
+            "nonce-123",
+        )
+        .is_err());
+
+        // alg: none rejected
+        let alg_none = format!(
+            "{}.{}.",
+            URL_SAFE_NO_PAD.encode(br#"{"alg":"none","typ":"JWT"}"#),
+            URL_SAFE_NO_PAD.encode(valid_claims.to_string().as_bytes())
+        );
+        assert!(OidcService::verify_id_token_with_jwks(
+            &alg_none,
+            &jwks,
+            "https://idp.example.com",
+            "file-api-client",
+            "nonce-123",
+        )
+        .is_err());
     }
 
     #[test]

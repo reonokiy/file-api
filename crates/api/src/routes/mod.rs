@@ -28,8 +28,10 @@ use utoipa_axum::routes;
 /// (excludes `/v1/files/proxy`, which is mounted separately with a larger multipart body limit).
 fn api_json_openapi_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
-        // Admin console auth & telemetry (adminSession cookie only; API keys rejected)
-        .routes(routes!(admin::login))
+        // Admin console auth & telemetry (OIDC login -> adminSession cookie only; API keys rejected)
+        .routes(routes!(admin::oidc_config))
+        .routes(routes!(admin::oidc_start))
+        .routes(routes!(admin::oidc_callback))
         .routes(routes!(admin::logout))
         .routes(routes!(admin::me))
         .routes(routes!(admin::usage))

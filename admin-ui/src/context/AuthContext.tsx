@@ -1,13 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { ApiError, setCsrfToken, setUnauthorizedHandler } from '@/api/client';
-import { adminLogin, adminLogout, adminMe } from '@/api/endpoints';
-import type { AdminLoginRequest, AdminMeResponse } from '@/api/types';
+import { adminLogout, adminMe } from '@/api/endpoints';
+import type { AdminMeResponse } from '@/api/types';
 
 interface AuthContextValue {
   session: AdminMeResponse | null;
   loading: boolean;
-  login: (credentials: AdminLoginRequest) => Promise<AdminMeResponse>;
   logout: () => Promise<void>;
   refreshSession: () => Promise<void>;
 }
@@ -48,23 +47,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => setUnauthorizedHandler(null);
   }, [clearSession, refreshSession]);
 
-  const login = useCallback(async (credentials: AdminLoginRequest) => {
-    const me = await adminLogin(credentials);
-    setCsrfToken(me.csrf_token);
-    setSession(me);
-    return me;
-  }, []);
-
   const logout = useCallback(async () => {
+    let endSessionUrl: string | undefined;
     try {
-      await adminLogout();
+      const res = await adminLogout();
+      endSessionUrl = res?.end_session_url;
     } finally {
       clearSession();
+    }
+    if (endSessionUrl) {
+      window.location.assign(endSessionUrl);
     }
   }, [clearSession]);
 
   return (
-    <AuthContext.Provider value={{ session, loading, login, logout, refreshSession }}>
+    <AuthContext.Provider value={{ session, loading, logout, refreshSession }}>
       {children}
     </AuthContext.Provider>
   );

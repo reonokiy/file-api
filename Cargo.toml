@@ -92,13 +92,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 
 # Cryptography & Encoding
-argon2 = "0.6"
 hmac = "0.13"
 sha2 = "0.11"
 hex = "0.4"
 base64 = "0.23"
 rand = "0.10"
 subtle = "2.6"
+jsonwebtoken = { version = "12.0", default-features = false, features = ["aws_lc_rs"] }
+reqwest = { version = "0.13", default-features = false, features = ["form", "json", "rustls"] }
 
 # CLI, Static Embedding & Misc
 clap = { version = "4.6", features = ["derive", "env"] }

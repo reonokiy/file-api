@@ -21,23 +21,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/admin/auth/login": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Authenticate with email and password to start an HttpOnly admin session. */
-        post: operations["adminLogin"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/v1/admin/auth/logout": {
         parameters: {
             query?: never;
@@ -47,8 +30,59 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Revoke the active admin session and clear the session cookie. */
+        /** Revoke the active admin session, clear the session cookie, and optionally return the IdP end-session URL. */
         post: operations["adminLogout"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/auth/oidc/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Complete the OIDC Authorization Code callback, issue an HttpOnly session cookie, and redirect back to Admin UI. */
+        get: operations["adminOidcCallback"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/auth/oidc/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Return public OIDC login button metadata (whether enabled, provider name, authorize URL). */
+        get: operations["adminOidcConfig"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/admin/auth/oidc/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Begin OIDC Authorization Code + PKCE (`S256`) login and redirect the browser to the IdP. */
+        get: operations["adminOidcStart"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -355,9 +389,8 @@ export interface components {
          * @enum {string}
          */
         ActorType: "user" | "api_key" | "client_token" | "system";
-        AdminLoginRequest: {
-            email: string;
-            password: string;
+        AdminLogoutResponse: {
+            end_session_url?: string | null;
         };
         AdminMeResponse: {
             csrf_token: string;
@@ -595,6 +628,11 @@ export interface components {
          * @enum {string}
          */
         JobStatus: "pending" | "running" | "done" | "dead";
+        OidcConfigResponse: {
+            authorize_url: string;
+            enabled: boolean;
+            provider_name: string;
+        };
         /** @description Cursor pagination metadata returned on list endpoints. */
         PageMeta: {
             has_more: boolean;
@@ -952,57 +990,6 @@ export interface operations {
             };
         };
     };
-    adminLogin: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["AdminLoginRequest"];
-            };
-        };
-        responses: {
-            /** @description Authenticated admin session */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AdminMeResponse"];
-                };
-            };
-            /** @description Malformed request */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Invalid credentials */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description No project membership */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-        };
-    };
     adminLogout: {
         parameters: {
             query?: never;
@@ -1013,11 +1000,13 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Logged out */
-            204: {
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["AdminLogoutResponse"];
+                };
             };
             /** @description Unauthorized */
             401: {
@@ -1030,6 +1019,87 @@ export interface operations {
             };
             /** @description Invalid CSRF token or API key rejected */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    adminOidcCallback: {
+        parameters: {
+            query?: {
+                code?: string;
+                state?: string;
+                error?: string;
+                error_description?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Redirect back to Admin UI (success or ?error=<code>) */
+            302: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    adminOidcConfig: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OIDC login configuration */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OidcConfigResponse"];
+                };
+            };
+        };
+    };
+    adminOidcStart: {
+        parameters: {
+            query?: {
+                redirect?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Redirect to OIDC identity provider */
+            302: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Upstream IdP discovery error */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description OIDC not configured */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

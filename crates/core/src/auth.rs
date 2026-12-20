@@ -2,13 +2,13 @@
 
 use crate::crypto::{
     generate_api_key, generate_opaque_token, hash_session_token, normalize_prefix, parse_api_key,
-    path_matches_prefix, verify_api_key_secret, verify_csrf_token, verify_password,
+    path_matches_prefix, verify_api_key_secret, verify_csrf_token,
 };
 use crate::db_err::{clamp_limit, map_db_err};
 use api_types::{
-    ActorType, AdminLoginRequest, AdminMeResponse, ApiKeyDto, ApiKeyEnvironment, ApiKeyId,
-    AppError, BucketId, CreateApiKeyRequest, CreateApiKeyResponse, IdCursor, PageResponse,
-    PatchApiKeyRequest, ProjectId, Role, UserId,
+    ActorType, AdminMeResponse, ApiKeyDto, ApiKeyEnvironment, ApiKeyId, AppError, BucketId,
+    CreateApiKeyRequest, CreateApiKeyResponse, IdCursor, PageResponse, PatchApiKeyRequest,
+    ProjectId, Role, UserId,
 };
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -270,50 +270,36 @@ impl AuthService {
         }
     }
 
-    /// Authenticates an admin user by email/password and creates a DB-backed session row.
+    /// Creates a DB-backed admin console session for an already-authenticated active user.
     /// Returns `(AdminMeResponse, raw_session_token, expires_at)`.
-    pub async fn login(
+    pub async fn create_session_for_user(
         &self,
-        req: &AdminLoginRequest,
+        user_id: Uuid,
         ip: Option<&str>,
         user_agent: Option<&str>,
     ) -> Result<(AdminMeResponse, String, DateTime<Utc>), AppError> {
-        let email = req.email.trim().to_ascii_lowercase();
-        if email.is_empty() || req.password.is_empty() {
-            return Err(AppError::unauthorized("invalid email or password"));
-        }
-
         #[derive(sqlx::FromRow)]
         struct UserRow {
             id: Uuid,
             email: String,
-            password_hash: String,
             display_name: Option<String>,
             is_active: bool,
         }
 
-        let user: Option<UserRow> = sqlx::query_as(
-            "SELECT id, email, password_hash, display_name, is_active FROM users WHERE email = $1",
+        let user: UserRow = sqlx::query_as(
+            "SELECT id, email, display_name, is_active FROM users WHERE id = $1",
         )
-        .bind(&email)
+        .bind(user_id)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| map_db_err(e, "lookup user for login"))?;
+        .map_err(|e| map_db_err(e, "lookup user for session"))?
+        .ok_or_else(|| AppError::unauthorized("user not found"))?;
 
-        let Some(user) = user else {
-            return Err(AppError::unauthorized("invalid email or password"));
-        };
         if !user.is_active {
-            return Err(AppError::unauthorized("invalid email or password"));
-        }
-
-        let password = req.password.clone();
-        let hash = user.password_hash.clone();
-        let ok = tokio::task::spawn_blocking(move || verify_password(&password, &hash))
-            .await
-            .map_err(|e| AppError::internal(format!("password verify task failed: {e}")))?;
-        if !ok {
-            return Err(AppError::unauthorized("invalid email or password"));
+            return Err(AppError::Forbidden {
+                code: "access_denied",
+                message: "user account is disabled".to_owned(),
+            });
         }
 
         #[derive(sqlx::FromRow)]
@@ -345,7 +331,10 @@ impl AuthService {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| map_db_err(e, "lookup project membership"))?
-        .ok_or_else(|| AppError::forbidden("user has no project membership"))?;
+        .ok_or_else(|| AppError::Forbidden {
+            code: "access_denied",
+            message: "user has no project membership".to_owned(),
+        })?;
 
         let role = Role::from_str(&membership.role)
             .map_err(|e| AppError::internal(format!("invalid role in database: {e}")))?;

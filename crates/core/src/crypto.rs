@@ -2,9 +2,6 @@
 //! RFC 5987 Content-Disposition building, download URL signing, ETag, and cursor helpers.
 
 use api_types::{decode_cursor, encode_cursor, ApiKeyEnvironment, ContentDisposition, CursorError};
-use argon2::password_hash::phc::PasswordHash;
-use argon2::password_hash::{PasswordHasher, PasswordVerifier};
-use argon2::Argon2;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Utc};
@@ -28,9 +25,6 @@ const MAX_FILENAME_BYTES: usize = 255;
 /// Errors returned by crypto, parsing, signing, and path sanitization helpers.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CryptoError {
-    #[error("password hashing failed: {0}")]
-    PasswordHash(String),
-
     #[error("invalid API key format")]
     InvalidApiKeyFormat,
 
@@ -42,29 +36,6 @@ pub enum CryptoError {
 
     #[error("download URL has expired")]
     SignatureExpired,
-}
-
-// ---------------------------------------------------------------------------
-// Password hashing (Argon2id)
-// ---------------------------------------------------------------------------
-
-/// Hashes a plaintext password using Argon2id with a random per-password salt.
-pub fn hash_password(password: &str) -> Result<String, CryptoError> {
-    Argon2::default()
-        .hash_password(password.as_bytes())
-        .map(|h| h.to_string())
-        .map_err(|e| CryptoError::PasswordHash(e.to_string()))
-}
-
-/// Verifies a plaintext password against an Argon2 PHC string hash.
-#[must_use]
-pub fn verify_password(password: &str, phc_hash: &str) -> bool {
-    let Ok(parsed) = PasswordHash::new(phc_hash) else {
-        return false;
-    };
-    Argon2::default()
-        .verify_password(password.as_bytes(), &parsed)
-        .is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -151,6 +122,32 @@ pub fn generate_opaque_token(num_bytes: usize) -> String {
     let mut bytes = vec![0u8; num_bytes];
     rand::rng().fill(&mut bytes[..]);
     URL_SAFE_NO_PAD.encode(&bytes)
+}
+
+/// Computes an RFC 7636 `S256` PKCE `code_challenge` for `verifier`.
+#[must_use]
+pub fn pkce_s256_challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(sha256_bytes(verifier.as_bytes()))
+}
+
+/// Sanitizes a post-login redirect target so open redirects are impossible.
+///
+/// Only relative paths starting with a single `/` (not `//`) and containing no
+/// backslashes or ASCII control characters are preserved; everything else falls back to `"/"`.
+#[must_use]
+pub fn sanitize_login_redirect(raw: Option<&str>) -> String {
+    let Some(candidate) = raw.map(str::trim) else {
+        return "/".to_owned();
+    };
+    if candidate.is_empty()
+        || !candidate.starts_with('/')
+        || candidate.starts_with("//")
+        || candidate.contains('\\')
+        || candidate.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return "/".to_owned();
+    }
+    candidate.to_owned()
 }
 
 /// Hashes an opaque session token with `HMAC-SHA256(session_pepper, token)`.

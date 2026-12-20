@@ -430,6 +430,17 @@ async fn handle_maintenance_prune(ctx: &JobContext) -> Result<(), WorkerError> {
     .await?
     .rows_affected();
 
+    let oidc_states_deleted = sqlx::query(
+        r#"
+        DELETE FROM oidc_auth_states
+        WHERE expires_at < now()
+           OR (consumed_at IS NOT NULL AND consumed_at < now() - interval '1 hour')
+        "#,
+    )
+    .execute(&ctx.pool)
+    .await?
+    .rows_affected();
+
     let jobs_deleted = sqlx::query(
         r#"
         DELETE FROM jobs
@@ -445,6 +456,7 @@ async fn handle_maintenance_prune(ctx: &JobContext) -> Result<(), WorkerError> {
     tracing::info!(
         idem_deleted,
         sessions_deleted,
+        oidc_states_deleted,
         jobs_deleted,
         "maintenance prune completed"
     );

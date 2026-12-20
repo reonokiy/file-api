@@ -1,9 +1,10 @@
 //! Runtime configuration loaded from environment variables.
 
-use api_types::Visibility;
+use api_types::{Role, Visibility};
 use cache::CacheConfig;
 use std::env;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::time::Duration;
 use storage::StorageConfig;
 use thiserror::Error;
@@ -21,6 +22,40 @@ pub enum ConfigError {
     Invalid(String),
 }
 
+/// OpenID Connect (OIDC) provider configuration for admin console SSO login.
+#[derive(Clone)]
+pub struct OidcConfig {
+    pub issuer_url: String,
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub redirect_uri: String,
+    pub provider_name: String,
+    pub scopes: String,
+    pub admin_emails: Vec<String>,
+    pub allowed_domains: Vec<String>,
+    pub default_role: Role,
+    pub allow_unverified_email: bool,
+    pub end_session_enabled: bool,
+}
+
+impl std::fmt::Debug for OidcConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcConfig")
+            .field("issuer_url", &self.issuer_url)
+            .field("client_id", &self.client_id)
+            .field("has_client_secret", &self.client_secret.is_some())
+            .field("redirect_uri", &self.redirect_uri)
+            .field("provider_name", &self.provider_name)
+            .field("scopes", &self.scopes)
+            .field("admin_emails", &self.admin_emails)
+            .field("allowed_domains", &self.allowed_domains)
+            .field("default_role", &self.default_role)
+            .field("allow_unverified_email", &self.allow_unverified_email)
+            .field("end_session_enabled", &self.end_session_enabled)
+            .finish()
+    }
+}
+
 /// Complete application configuration matching `.env.example` and operational overrides.
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -31,6 +66,7 @@ pub struct AppConfig {
     pub api_addr: String,
     pub download_addr: String,
     pub public_api_base_url: String,
+    pub public_admin_base_url: String,
     pub public_download_base_url: String,
 
     // Auth & Signing Secrets
@@ -41,9 +77,12 @@ pub struct AppConfig {
     pub cors_allowed_origins: Vec<String>,
     pub session_ttl_secs: u64,
 
+    // OIDC Auth (Admin Console login is OIDC-only)
+    pub oidc_provider_name: String,
+    pub oidc: Option<OidcConfig>,
+
     // Seed / Bootstrap defaults
-    pub admin_bootstrap_email: String,
-    pub admin_bootstrap_password: String,
+    pub seed_admin_emails: Vec<String>,
     pub seed_project_slug: String,
     pub seed_project_name: String,
     pub default_storage_bucket_ref: String,
@@ -96,6 +135,10 @@ impl AppConfig {
             &["PUBLIC_API_BASE_URL", "PUBLIC_API_URL"],
             "http://localhost:8080",
         ));
+        let public_admin_base_url = trim_trailing_slash(env_or(
+            "PUBLIC_ADMIN_BASE_URL",
+            &public_api_base_url,
+        ));
         let public_download_base_url = trim_trailing_slash(env_any(
             &["PUBLIC_DOWNLOAD_BASE_URL", "PUBLIC_DOWNLOAD_URL"],
             "http://localhost:8081",
@@ -122,14 +165,46 @@ impl AppConfig {
             .collect();
         let session_ttl_secs = parse_num("SESSION_TTL_SECS", 24 * 60 * 60)?;
 
-        let admin_bootstrap_email = env_any(
-            &["ADMIN_BOOTSTRAP_EMAIL", "SEED_ADMIN_EMAIL"],
-            "admin@example.com",
-        );
-        let admin_bootstrap_password = env_any(
-            &["ADMIN_BOOTSTRAP_PASSWORD", "SEED_ADMIN_PASSWORD"],
-            "change-me-dev-password",
-        );
+        let seed_admin_emails = parse_email_list_any(&[
+            "OIDC_ADMIN_EMAILS",
+            "ADMIN_BOOTSTRAP_EMAIL",
+            "SEED_ADMIN_EMAIL",
+        ]);
+        let oidc_provider_name = env_or("OIDC_PROVIDER_NAME", "SSO");
+        let oidc = if let Some(issuer_url) = env_opt("OIDC_ISSUER_URL") {
+            let issuer_url = trim_trailing_slash(issuer_url.trim().to_owned());
+            let client_id = required_env("OIDC_CLIENT_ID")?;
+            let client_secret = env_opt("OIDC_CLIENT_SECRET");
+            let redirect_uri = env_or(
+                "OIDC_REDIRECT_URI",
+                &format!("{public_admin_base_url}/v1/admin/auth/oidc/callback"),
+            );
+            let scopes = env_or("OIDC_SCOPES", "openid email profile");
+            let allowed_domains = parse_lower_list("OIDC_ALLOWED_DOMAINS");
+            let default_role_raw = env_or("OIDC_DEFAULT_ROLE", "viewer");
+            let default_role = Role::from_str(&default_role_raw.trim().to_ascii_lowercase())
+                .map_err(|err| ConfigError::InvalidEnv {
+                    name: "OIDC_DEFAULT_ROLE",
+                    reason: err.to_string(),
+                })?;
+            let allow_unverified_email = parse_bool("OIDC_ALLOW_UNVERIFIED_EMAIL", false)?;
+            let end_session_enabled = parse_bool("OIDC_END_SESSION_ENABLED", false)?;
+            Some(OidcConfig {
+                issuer_url,
+                client_id,
+                client_secret,
+                redirect_uri,
+                provider_name: oidc_provider_name.clone(),
+                scopes,
+                admin_emails: seed_admin_emails.clone(),
+                allowed_domains,
+                default_role,
+                allow_unverified_email,
+                end_session_enabled,
+            })
+        } else {
+            None
+        };
         let seed_project_slug = env_or("SEED_PROJECT_SLUG", "default");
         let seed_project_name = env_or("SEED_PROJECT_NAME", "Default Project");
 
@@ -191,6 +266,7 @@ impl AppConfig {
             api_addr,
             download_addr,
             public_api_base_url,
+            public_admin_base_url,
             public_download_base_url,
             api_key_pepper,
             session_pepper,
@@ -198,8 +274,9 @@ impl AppConfig {
             cookie_secure,
             cors_allowed_origins,
             session_ttl_secs,
-            admin_bootstrap_email,
-            admin_bootstrap_password,
+            oidc_provider_name,
+            oidc,
+            seed_admin_emails,
             seed_project_slug,
             seed_project_name,
             default_storage_bucket_ref,
@@ -405,4 +482,25 @@ fn trim_trailing_slash(mut s: String) -> String {
         s.pop();
     }
     s
+}
+
+fn parse_lower_list(name: &str) -> Vec<String> {
+    env_opt(name)
+        .map(|raw| {
+            raw.split(',')
+                .map(|item| item.trim().to_ascii_lowercase())
+                .filter(|item| !item.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_email_list_any(names: &[&str]) -> Vec<String> {
+    for name in names {
+        let items = parse_lower_list(name);
+        if !items.is_empty() {
+            return items;
+        }
+    }
+    Vec::new()
 }

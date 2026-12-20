@@ -1,6 +1,6 @@
 import { apiRequest, getCachedEtag } from './client';
 import type {
-  AdminLoginRequest,
+  AdminLogoutResponse,
   AdminMeResponse,
   AdminUsageResponse,
   ApiKeyDto,
@@ -22,6 +22,7 @@ import type {
   ListBucketsParams,
   ListFilesParams,
   ListJobsParams,
+  OidcConfigResponse,
   PageResponse,
   PatchBucketRequest,
   PatchFileRequest,
@@ -45,16 +46,14 @@ export function getHealthReady(): Promise<HealthResponse> {
 // Admin Auth & Telemetry
 // ---------------------------------------------------------------------------
 
-export function adminLogin(body: AdminLoginRequest): Promise<AdminMeResponse> {
-  return apiRequest<AdminMeResponse>('/v1/admin/auth/login', {
-    method: 'POST',
-    body,
+export function getOidcConfig(): Promise<OidcConfigResponse> {
+  return apiRequest<OidcConfigResponse>('/v1/admin/auth/oidc/config', {
     skipUnauthorizedHook: true,
   });
 }
 
-export function adminLogout(): Promise<void> {
-  return apiRequest<void>('/v1/admin/auth/logout', {
+export function adminLogout(): Promise<AdminLogoutResponse> {
+  return apiRequest<AdminLogoutResponse>('/v1/admin/auth/logout', {
     method: 'POST',
     skipUnauthorizedHook: true,
   });
