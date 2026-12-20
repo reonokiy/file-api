@@ -14,7 +14,7 @@ pub use cache;
 pub use error::{problem_response, ApiError, PROBLEM_JSON_CONTENT_TYPE};
 pub use file_api_core;
 pub use openapi::{build_openapi_from_parts, DOCS_HTML};
-pub use routes::{api_router, build_openapi, download_router};
+pub use routes::{api_router, api_router_for_zone, build_openapi, download_router, internal_api_router};
 pub use state::{
     AppState, CSRF_HEADER_NAME, IDEMPOTENCY_KEY_HEADER, JSON_BODY_LIMIT_BYTES,
     OIDC_BIND_COOKIE_NAME, REQUEST_ID_HEADER, SESSION_COOKIE_NAME,
@@ -42,16 +42,22 @@ mod tests {
         let cfg = AppConfig {
             database_url: "postgres://unused:unused@127.0.0.1:5432/unused".to_owned(),
             api_addr: "127.0.0.1:0".to_owned(),
+            internal_api_addr: Some("127.0.0.1:0".to_owned()),
             download_addr: "127.0.0.1:0".to_owned(),
             public_api_base_url: "http://localhost:8080".to_owned(),
+            internal_api_base_url: Some("http://localhost:8082".to_owned()),
             public_admin_base_url: "http://localhost:5173".to_owned(),
+            internal_admin_base_url: "http://localhost:8082".to_owned(),
             public_download_base_url: "http://localhost:8081".to_owned(),
+            internal_download_base_url: "http://localhost:8081".to_owned(),
             api_key_pepper: "test-api-key-pepper-0123456789abcdef".to_owned(),
             session_pepper: "test-session-pepper-0123456789abcdef".to_owned(),
             download_signing_secret: "test-download-signing-secret-0123456789".to_owned(),
             cookie_secure: false,
+            internal_cookie_secure: false,
             cors_allowed_origins: vec!["http://localhost:5173".to_owned()],
             session_ttl_secs: 3600,
+            public_cache_max_age_secs: 300,
             oidc_provider_name: "SSO".to_owned(),
             oidc: None,
             seed_admin_emails: vec!["admin@example.com".to_owned()],
@@ -190,8 +196,40 @@ mod tests {
         );
         assert_eq!(doc["paths"]["/v1/fs/list"]["get"]["x-audience"], "public");
         assert!(doc["components"]["schemas"]["ProblemDetails"].is_object());
+        assert!(doc["components"]["schemas"]["NetworkZone"].is_object());
         assert!(doc["components"]["securitySchemes"]["apiKeyAuth"].is_object());
         assert!(doc["components"]["securitySchemes"]["adminSession"].is_object());
+
+        let auth_me_props = &doc["components"]["schemas"]["AuthMeResponse"]["properties"];
+        assert!(auth_me_props["network_zone"].is_object());
+        assert!(auth_me_props["public_api_base_url"].is_object());
+        assert!(auth_me_props["internal_api_base_url"].is_object());
+
+        // No separate /p/*, /i/*, or /i-list routes.
+        for path_key in doc["paths"].as_object().unwrap().keys() {
+            assert!(!path_key.starts_with("/p/"), "unexpected route {path_key}");
+            assert!(!path_key.starts_with("/i/"), "unexpected route {path_key}");
+            assert_ne!(path_key, "/i-list", "unexpected route {path_key}");
+        }
+
+        // Read/download-url operations expose optional auth ({}) alongside apiKeyAuth & adminSession.
+        for (path, method) in [
+            ("/v1/fs/list", "get"),
+            ("/v1/fs/stat", "get"),
+            ("/v1/fs/content", "get"),
+            ("/v1/fs/content", "head"),
+            ("/v1/fs/download-url", "post"),
+        ] {
+            let sec = doc["paths"][path][method]["security"]
+                .as_array()
+                .expect("security array");
+            assert!(
+                sec.iter().any(|item| item == &serde_json::json!({})),
+                "expected empty security entry on {method} {path}: {sec:?}"
+            );
+            assert!(sec.iter().any(|item| item.get("apiKeyAuth").is_some()));
+            assert!(sec.iter().any(|item| item.get("adminSession").is_some()));
+        }
 
         // Ensure query parameter structs emit `in: query`
         let list_params = doc["paths"]["/v1/fs/list"]["get"]["parameters"]
@@ -388,6 +426,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/v1/fs/list")
@@ -397,5 +436,154 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        for forbidden_path in ["/p/logo.png", "/i/doc.pdf", "/i-list"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(forbidden_path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "expected download_router to omit {forbidden_path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn optional_flex_auth_is_fail_closed_and_preserves_zone() {
+        use api_types::NetworkZone;
+        use axum::extract::FromRequestParts;
+        use extractors::OptionalFlexAuth;
+        use file_api_core::AuthContext;
+
+        let state = test_state();
+
+        // Direct extractor tests: bad Authorization or empty cookie MUST return 401 (never Anonymous).
+        for (label, auth_hdr, cookie_hdr) in [
+            ("non-bearer", Some("Basic dXNlcjpwYXNz"), None),
+            ("malformed-bearer", Some("Bearer not-a-valid-key"), None),
+            ("empty-session-cookie", None, Some("file_api_session=")),
+        ] {
+            let mut builder = Request::builder().uri("/v1/fs/list?path=/");
+            if let Some(a) = auth_hdr {
+                builder = builder.header(header::AUTHORIZATION, a);
+            }
+            if let Some(c) = cookie_hdr {
+                builder = builder.header(header::COOKIE, c);
+            }
+            let (mut parts, _) = builder.body(()).unwrap().into_parts();
+            parts.extensions.insert(NetworkZone::Internal);
+            let err = OptionalFlexAuth::from_request_parts(&mut parts, &state)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.inner.http_status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for {label}"
+            );
+        }
+
+        // Direct extractor test: no credentials produces Anonymous carrying listener zone.
+        for zone in [NetworkZone::External, NetworkZone::Internal] {
+            let (mut parts, _) = Request::builder()
+                .uri("/v1/fs/list?path=/")
+                .body(())
+                .unwrap()
+                .into_parts();
+            parts.extensions.insert(zone);
+            let OptionalFlexAuth(ctx) = OptionalFlexAuth::from_request_parts(&mut parts, &state)
+                .await
+                .unwrap();
+            assert!(matches!(ctx, AuthContext::Anonymous { zone: z } if z == zone));
+        }
+
+        // Router-level symmetry and zone-specific anonymous authorization (no DB required).
+        let ext = api_router(state.clone());
+        let internal = internal_api_router(state);
+
+        // Both listeners serve identical health/config endpoints.
+        for (name, app) in [("external", &ext), ("internal", &internal)] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/health/live")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{name} /health/live");
+
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/v1/auth/oidc/config")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{name} /v1/auth/oidc/config");
+        }
+
+        // Fail-closed over router: bad Bearer on Internal root list returns 401.
+        let resp = internal
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/fs/list?path=/")
+                    .header(header::AUTHORIZATION, "Basic invalid")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Anonymous zone-gating rejections return 401 before touching Postgres.
+        let cases = [
+            (&ext, "GET", "/v1/fs/list?path=/", None),
+            (&ext, "GET", "/v1/fs/list?path=/public", None),
+            (&ext, "GET", "/v1/fs/list?path=/internal", None),
+            (&ext, "GET", "/v1/fs/stat?path=/public", None),
+            (&ext, "GET", "/v1/fs/stat?path=/internal/doc.pdf", None),
+            (&ext, "GET", "/v1/fs/content?path=/internal/doc.pdf", None),
+            (&ext, "GET", "/v1/fs/content?path=/shared/doc.pdf", None),
+            (&ext, "POST", "/v1/fs/download-url", Some(r#"{"path":"/internal/doc.pdf"}"#)),
+            (&ext, "POST", "/v1/fs/mkdir", Some(r#"{"path":"/public/sub"}"#)),
+            (&internal, "GET", "/v1/fs/list?path=/public", None),
+            (&internal, "GET", "/v1/fs/list?path=/shared", None),
+            (&internal, "GET", "/v1/fs/list?path=/me", None),
+            (&internal, "GET", "/v1/fs/stat?path=/", None),
+            (&internal, "GET", "/v1/fs/stat?path=/public", None),
+            (&internal, "GET", "/v1/fs/stat?path=/shared/doc.pdf", None),
+            (&internal, "GET", "/v1/fs/content?path=/shared/doc.pdf", None),
+            (&internal, "POST", "/v1/fs/download-url", Some(r#"{"path":"/shared/doc.pdf"}"#)),
+            (&internal, "POST", "/v1/fs/mkdir", Some(r#"{"path":"/internal/sub"}"#)),
+        ];
+        for (app, method, uri, body) in cases {
+            let mut req = Request::builder().method(method).uri(uri);
+            let b = if let Some(json) = body {
+                req = req.header(header::CONTENT_TYPE, "application/json");
+                Body::from(json)
+            } else {
+                Body::empty()
+            };
+            let resp = app.clone().oneshot(req.body(b).unwrap()).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for {method} {uri}"
+            );
+        }
     }
 }

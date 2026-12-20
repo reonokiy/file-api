@@ -1,4 +1,4 @@
-//! Control-plane (`:8080`) and isolated download (`:8081`) router assembly.
+//! Control-plane (`:8080` external, `:8082` internal) and isolated download (`:8081`) router assembly.
 
 pub mod admin;
 pub mod api_keys;
@@ -16,10 +16,10 @@ use crate::middleware::{
 };
 use crate::openapi::{build_openapi_from_parts, docs_html, openapi_json, openapi_yaml};
 use crate::state::{AppState, JSON_BODY_LIMIT_BYTES};
+use api_types::NetworkZone;
 use axum::extract::DefaultBodyLimit;
-use axum::middleware;
 use axum::routing::{get, put};
-use axum::Router;
+use axum::{middleware, Extension, Router};
 use utoipa::openapi::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -70,10 +70,12 @@ pub fn build_openapi() -> OpenApi {
     build_openapi_from_parts(raw_api)
 }
 
-/// Builds the control-plane HTTP router (`:8080`).
+/// Builds the control-plane HTTP router bound to `zone`.
+/// Both `NetworkZone::External` (`:8080`) and `NetworkZone::Internal` (`:8082`) mount the exact
+/// same route surface; only permission rules and zone-specific auth/download config differ.
 /// `PUT /v1/fs/content` overrides `DefaultBodyLimit` with `proxy_upload_max_bytes` while
 /// all JSON routes remain capped at `2 MiB`.
-pub fn api_router(state: AppState) -> Router {
+pub fn api_router_for_zone(state: AppState, zone: NetworkZone) -> Router {
     let cors = build_cors_layer(&state.config.cors_allowed_origins);
     let proxy_limit =
         usize::try_from(state.config.proxy_upload_max_bytes).unwrap_or(10 * 1024 * 1024);
@@ -96,10 +98,21 @@ pub fn api_router(state: AppState) -> Router {
         .route("/openapi.yaml", get(openapi_yaml))
         .route("/docs", get(docs_html))
         .merge(merged_v1)
+        .layer(Extension(zone))
         .layer(cors)
         .layer(redacted_trace_layer())
         .layer(sensitive_headers_layer())
         .layer(middleware::from_fn(request_id_middleware))
         .layer(catch_panic_layer())
         .with_state(state)
+}
+
+/// Builds the external control-plane HTTP router (`:8080`).
+pub fn api_router(state: AppState) -> Router {
+    api_router_for_zone(state, NetworkZone::External)
+}
+
+/// Builds the internal control-plane HTTP router (`:8082`).
+pub fn internal_api_router(state: AppState) -> Router {
+    api_router_for_zone(state, NetworkZone::Internal)
 }

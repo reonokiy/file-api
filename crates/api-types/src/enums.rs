@@ -236,3 +236,11 @@ define_string_enum!(
         Attachment => "attachment",
     }
 );
+
+define_string_enum!(
+    /// Network listener zone on which a request was received.
+    pub enum NetworkZone {
+        External => "external",
+        Internal => "internal",
+    }
+);

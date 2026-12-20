@@ -2,17 +2,17 @@
 
 use crate::delivery::{serve_resolved_node, ServeOptions};
 use crate::error::ApiError;
-use crate::extractors::{AppJson, AppQuery, FlexAuth, RequestMeta};
+use crate::extractors::{AppJson, AppQuery, FlexAuth, OptionalFlexAuth, RequestMeta};
 use crate::state::AppState;
 use api_types::{
     AuditOutcome, ContentDisposition, DeleteNodeResponse, DownloadUrlRequest, DownloadUrlResponse,
-    FsListResponse, FsNodeDto, MkdirRequest, MoveNodeRequest, ProblemDetails,
+    FsListResponse, FsNodeDto, MkdirRequest, MoveNodeRequest, NetworkZone, ProblemDetails,
 };
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
-use file_api_core::{AuditEntry, PutContentRequest};
+use axum::{Extension, Json};
+use file_api_core::{path_matches_dir_prefix, AuditEntry, PutContentRequest};
 use http::{header, HeaderMap, HeaderValue, StatusCode};
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -76,13 +76,15 @@ pub struct GetContentQuery {
 }
 
 /// List entries in a VFS directory, hiding unreadable siblings while preserving navigable branches.
+/// Authentication is optional on the internal listener (`/` reveals only `/internal`, and `/internal`
+/// subtrees are browsable anonymously); the external listener requires authentication.
 #[utoipa::path(
     get,
     path = "/v1/fs/list",
     operation_id = "fsList",
     tag = "fs",
     params(FsListQuery),
-    security(("apiKeyAuth" = []), ("adminSession" = [])),
+    security((), ("apiKeyAuth" = []), ("adminSession" = [])),
     responses(
         (status = 200, description = "Directory listing with effective_permission", body = FsListResponse),
         (status = 400, description = "Invalid path or not a directory", body = ProblemDetails, content_type = "application/problem+json"),
@@ -93,7 +95,7 @@ pub struct GetContentQuery {
 )]
 pub async fn list_nodes(
     State(state): State<AppState>,
-    FlexAuth(ctx): FlexAuth,
+    OptionalFlexAuth(ctx): OptionalFlexAuth,
     meta: RequestMeta,
     AppQuery(query): AppQuery<FsListQuery>,
 ) -> Result<Json<FsListResponse>, ApiError> {
@@ -107,13 +109,15 @@ pub async fn list_nodes(
 }
 
 /// Inspect metadata and strong ETag for a VFS file or directory node.
+/// Authentication is optional for `/public/...` files on both listeners and for `/internal`
+/// dirs/files on the internal listener (anonymous responses redact owner/metadata).
 #[utoipa::path(
     get,
     path = "/v1/fs/stat",
     operation_id = "fsStat",
     tag = "fs",
     params(FsPathQuery),
-    security(("apiKeyAuth" = []), ("adminSession" = [])),
+    security((), ("apiKeyAuth" = []), ("adminSession" = [])),
     responses(
         (status = 200, description = "Node metadata", body = FsNodeDto),
         (status = 304, description = "Not Modified"),
@@ -125,7 +129,7 @@ pub async fn list_nodes(
 )]
 pub async fn stat_node(
     State(state): State<AppState>,
-    FlexAuth(ctx): FlexAuth,
+    OptionalFlexAuth(ctx): OptionalFlexAuth,
     meta: RequestMeta,
     req_headers: HeaderMap,
     AppQuery(query): AppQuery<FsPathQuery>,
@@ -179,11 +183,14 @@ pub async fn mkdir(
         .await
         .map_err(|e| ApiError::with_context(e, meta.request_id.clone(), Some(meta.instance.clone())))?;
 
+    let principal = ctx
+        .require_authenticated()
+        .map_err(|e| ApiError::with_context(e, meta.request_id.clone(), Some(meta.instance.clone())))?;
     let _ = state
         .audit
         .record(AuditEntry {
-            actor_type: ctx.actor_type(),
-            actor_id: Some(ctx.actor_id()),
+            actor_type: principal.actor_type,
+            actor_id: Some(principal.actor_id),
             action: "fs.mkdir".to_owned(),
             resource_type: "node".to_owned(),
             resource_id: Some(dto.id.as_uuid()),
@@ -228,11 +235,14 @@ pub async fn move_node(
         .await
         .map_err(|e| ApiError::with_context(e, meta.request_id.clone(), Some(meta.instance.clone())))?;
 
+    let principal = ctx
+        .require_authenticated()
+        .map_err(|e| ApiError::with_context(e, meta.request_id.clone(), Some(meta.instance.clone())))?;
     let _ = state
         .audit
         .record(AuditEntry {
-            actor_type: ctx.actor_type(),
-            actor_id: Some(ctx.actor_id()),
+            actor_type: principal.actor_type,
+            actor_id: Some(principal.actor_id),
             action: "fs.move".to_owned(),
             resource_type: "node".to_owned(),
             resource_id: Some(dto.id.as_uuid()),
@@ -281,11 +291,14 @@ pub async fn delete_node(
         .await
         .map_err(|e| ApiError::with_context(e, meta.request_id.clone(), Some(meta.instance.clone())))?;
 
+    let principal = ctx
+        .require_authenticated()
+        .map_err(|e| ApiError::with_context(e, meta.request_id.clone(), Some(meta.instance.clone())))?;
     let _ = state
         .audit
         .record(AuditEntry {
-            actor_type: ctx.actor_type(),
-            actor_id: Some(ctx.actor_id()),
+            actor_type: principal.actor_type,
+            actor_id: Some(principal.actor_id),
             action: "fs.delete".to_owned(),
             resource_type: "node".to_owned(),
             resource_id: None,
@@ -356,11 +369,14 @@ pub async fn put_content(
         .await
         .map_err(|e| ApiError::with_context(e, meta.request_id.clone(), Some(meta.instance.clone())))?;
 
+    let principal = ctx
+        .require_authenticated()
+        .map_err(|e| ApiError::with_context(e, meta.request_id.clone(), Some(meta.instance.clone())))?;
     let _ = state
         .audit
         .record(AuditEntry {
-            actor_type: ctx.actor_type(),
-            actor_id: Some(ctx.actor_id()),
+            actor_type: principal.actor_type,
+            actor_id: Some(principal.actor_id),
             action: if overwritten {
                 "fs.overwrite".to_owned()
             } else {
@@ -391,13 +407,15 @@ pub async fn put_content(
 }
 
 /// Download file bytes via same-origin control plane (forces `attachment` + sandbox CSP).
+/// Authentication is optional for `/public/...` files on both listeners and for `/internal/...`
+/// files on the internal listener.
 #[utoipa::path(
     get,
     path = "/v1/fs/content",
     operation_id = "fsGetContent",
     tag = "fs",
     params(GetContentQuery),
-    security(("apiKeyAuth" = []), ("adminSession" = [])),
+    security((), ("apiKeyAuth" = []), ("adminSession" = [])),
     responses(
         (status = 200, description = "File bytes"),
         (status = 206, description = "Partial content"),
@@ -410,7 +428,7 @@ pub async fn put_content(
 )]
 pub async fn get_content(
     State(state): State<AppState>,
-    FlexAuth(ctx): FlexAuth,
+    OptionalFlexAuth(ctx): OptionalFlexAuth,
     meta: RequestMeta,
     req_headers: HeaderMap,
     AppQuery(query): AppQuery<GetContentQuery>,
@@ -419,13 +437,15 @@ pub async fn get_content(
 }
 
 /// Retrieve headers for file content without body.
+/// Authentication is optional for `/public/...` files on both listeners and for `/internal/...`
+/// files on the internal listener.
 #[utoipa::path(
     head,
     path = "/v1/fs/content",
     operation_id = "fsHeadContent",
     tag = "fs",
     params(GetContentQuery),
-    security(("apiKeyAuth" = []), ("adminSession" = [])),
+    security((), ("apiKeyAuth" = []), ("adminSession" = [])),
     responses(
         (status = 200, description = "File headers"),
         (status = 304, description = "Not Modified"),
@@ -436,7 +456,7 @@ pub async fn get_content(
 )]
 pub async fn head_content(
     State(state): State<AppState>,
-    FlexAuth(ctx): FlexAuth,
+    OptionalFlexAuth(ctx): OptionalFlexAuth,
     meta: RequestMeta,
     req_headers: HeaderMap,
     AppQuery(query): AppQuery<GetContentQuery>,
@@ -458,6 +478,15 @@ async fn serve_content_inner(
         .await
         .map_err(|e| ApiError::with_context(e, meta.request_id.clone(), Some(meta.instance.clone())))?;
 
+    let is_anonymous_public = ctx.is_anonymous()
+        && path_matches_dir_prefix(&resolved.dto.path, "/public")
+        && resolved.dto.path != "/public";
+    let cache_control = if is_anonymous_public {
+        format!("public, max-age={}", state.config.public_cache_max_age_secs)
+    } else {
+        "private, max-age=300".to_owned()
+    };
+
     let filename = query
         .filename
         .clone()
@@ -472,19 +501,22 @@ async fn serve_content_inner(
             filename: &filename,
             same_origin: true,
             is_head,
+            cache_control: &cache_control,
         },
     )
     .await
 }
 
 /// Generate a signed download URL (routed to isolated cache listener `:8081` or direct presigned GET).
+/// Authentication is optional for `/public/...` files on both listeners and for `/internal/...`
+/// files on the internal listener.
 #[utoipa::path(
     post,
     path = "/v1/fs/download-url",
     operation_id = "fsCreateDownloadUrl",
     tag = "fs",
     request_body = DownloadUrlRequest,
-    security(("apiKeyAuth" = []), ("adminSession" = [])),
+    security((), ("apiKeyAuth" = []), ("adminSession" = [])),
     responses(
         (status = 200, description = "Signed download URL", body = DownloadUrlResponse),
         (status = 400, description = "Invalid path or directory", body = ProblemDetails, content_type = "application/problem+json"),
@@ -495,13 +527,18 @@ async fn serve_content_inner(
 )]
 pub async fn create_download_url(
     State(state): State<AppState>,
-    FlexAuth(ctx): FlexAuth,
+    zone_ext: Option<Extension<NetworkZone>>,
+    OptionalFlexAuth(ctx): OptionalFlexAuth,
     meta: RequestMeta,
     AppJson(req): AppJson<DownloadUrlRequest>,
 ) -> Result<Json<DownloadUrlResponse>, ApiError> {
+    let zone = zone_ext
+        .map(|Extension(z)| z)
+        .or_else(|| ctx.zone())
+        .unwrap_or(NetworkZone::External);
     let resp = state
         .fs
-        .create_download_url(&ctx, req)
+        .create_download_url(&ctx, req, state.config.download_base_url(zone))
         .await
         .map_err(|e| ApiError::with_context(e, meta.request_id, Some(meta.instance)))?;
     Ok(Json(resp))

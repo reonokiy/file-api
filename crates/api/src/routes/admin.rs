@@ -7,9 +7,9 @@ use crate::extractors::{
 };
 use crate::state::AppState;
 use api_types::{
-    AclId, AdminUsageResponse, AppError, AuditLogDto, AuditOutcome, CreateDirectoryAclRequest,
-    DirectoryAclDto, JobDto, JobStatus, PageResponse, PatchUserRequest, PermissionCheckResponse,
-    ProblemDetails, UserDto, UserId,
+    AclId, ActorType, AdminUsageResponse, AppError, AuditLogDto, AuditOutcome,
+    CreateDirectoryAclRequest, DirectoryAclDto, JobDto, JobStatus, PageResponse, PatchUserRequest,
+    PermissionCheckResponse, ProblemDetails, UserDto, UserId,
 };
 use axum::extract::State;
 use axum::Json;
@@ -117,7 +117,7 @@ pub async fn patch_user(
     AppPath(user_id): AppPath<UserId>,
     AppJson(req): AppJson<PatchUserRequest>,
 ) -> Result<Json<UserDto>, ApiError> {
-    let ctx = AuthContext::Session(principal);
+    let ctx = AuthContext::Session(principal.clone());
     let dto = state
         .users
         .patch(&ctx, user_id, req)
@@ -127,8 +127,8 @@ pub async fn patch_user(
     let _ = state
         .audit
         .record(AuditEntry {
-            actor_type: ctx.actor_type(),
-            actor_id: Some(ctx.actor_id()),
+            actor_type: ActorType::User,
+            actor_id: Some(principal.user_id),
             action: "admin.user.update".to_owned(),
             resource_type: "user".to_owned(),
             resource_id: Some(dto.id.as_uuid()),
@@ -200,7 +200,7 @@ pub async fn create_acl(
     meta: RequestMeta,
     AppJson(req): AppJson<CreateDirectoryAclRequest>,
 ) -> Result<(StatusCode, Json<DirectoryAclDto>), ApiError> {
-    let ctx = AuthContext::Session(principal);
+    let ctx = AuthContext::Session(principal.clone());
     let dto = state
         .acls
         .create(&ctx, req)
@@ -210,8 +210,8 @@ pub async fn create_acl(
     let _ = state
         .audit
         .record(AuditEntry {
-            actor_type: ctx.actor_type(),
-            actor_id: Some(ctx.actor_id()),
+            actor_type: ActorType::User,
+            actor_id: Some(principal.user_id),
             action: "admin.acl.upsert".to_owned(),
             resource_type: "acl".to_owned(),
             resource_id: Some(dto.id.as_uuid()),
@@ -253,7 +253,7 @@ pub async fn delete_acl(
     meta: RequestMeta,
     AppPath(acl_id): AppPath<AclId>,
 ) -> Result<StatusCode, ApiError> {
-    let ctx = AuthContext::Session(principal);
+    let ctx = AuthContext::Session(principal.clone());
     let dto = state
         .acls
         .delete(&ctx, acl_id)
@@ -263,8 +263,8 @@ pub async fn delete_acl(
     let _ = state
         .audit
         .record(AuditEntry {
-            actor_type: ctx.actor_type(),
-            actor_id: Some(ctx.actor_id()),
+            actor_type: ActorType::User,
+            actor_id: Some(principal.user_id),
             action: "admin.acl.delete".to_owned(),
             resource_type: "acl".to_owned(),
             resource_id: Some(dto.id.as_uuid()),

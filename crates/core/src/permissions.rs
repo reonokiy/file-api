@@ -4,8 +4,8 @@ use crate::auth::AuthContext;
 use crate::crypto::{is_strict_ancestor, normalize_fs_path, path_matches_dir_prefix};
 use crate::db_err::map_db_err;
 use api_types::{
-    AclId, AclSubjectType, AppError, CreateDirectoryAclRequest, DirectoryAclDto, Permission,
-    PermissionCheckResponse, Role, UserId,
+    AclId, AclSubjectType, AppError, CreateDirectoryAclRequest, DirectoryAclDto, NetworkZone,
+    Permission, PermissionCheckResponse, Role, UserId,
 };
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -64,7 +64,7 @@ pub struct PermissionEvaluation<'a> {
 /// 4. DB rule beats built-in defaults.
 /// 5. Built-in defaults for `Role::Member`:
 ///    - `write` on `/users/{handle}`
-///    - `read` on `/shared`
+///    - `read` on `/shared`, `/public`, and `/internal`
 ///    - `none` everywhere else (`/`, `/users`, `/users/{other}`, ...).
 #[must_use]
 pub fn evaluate_permission_detailed<'a>(
@@ -111,7 +111,10 @@ pub fn evaluate_permission_detailed<'a>(
     let home_prefix = format!("/users/{user_handle}");
     let permission = if path_matches_dir_prefix(normalized_path, &home_prefix) {
         Permission::Write
-    } else if path_matches_dir_prefix(normalized_path, "/shared") {
+    } else if path_matches_dir_prefix(normalized_path, "/shared")
+        || path_matches_dir_prefix(normalized_path, "/public")
+        || path_matches_dir_prefix(normalized_path, "/internal")
+    {
         Permission::Read
     } else {
         Permission::None
@@ -175,20 +178,62 @@ pub fn effective_permission_for_principal(
 }
 
 /// Evaluates effective permission for `ctx` against `normalized_path`.
+/// Anonymous callers always receive `Permission::None` here; use the dedicated
+/// `anonymous_can_*` helpers for listener-zone public/internal access rules.
 #[must_use]
 pub fn effective_permission_for_ctx(
     ctx: &AuthContext,
     normalized_path: &str,
     rules: &[AclRule],
 ) -> Permission {
+    let Ok(principal) = ctx.require_authenticated() else {
+        return Permission::None;
+    };
     effective_permission_for_principal(
-        ctx.user_role(),
-        ctx.user_id(),
-        ctx.user_handle(),
+        principal.role,
+        principal.user_id,
+        principal.user_handle,
         normalized_path,
         rules,
-        ctx.api_key_restriction(),
+        principal.api_key_restriction,
     )
+}
+
+/// Returns `true` if an anonymous caller on `zone` may read or stat a file at `normalized_path`.
+/// Bare zone roots (`/public`, `/internal`) return `false`.
+#[must_use]
+pub fn anonymous_can_read_file(zone: NetworkZone, normalized_path: &str) -> bool {
+    let in_public_file =
+        path_matches_dir_prefix(normalized_path, "/public") && normalized_path != "/public";
+    match zone {
+        NetworkZone::External => in_public_file,
+        NetworkZone::Internal => {
+            let in_internal_file = path_matches_dir_prefix(normalized_path, "/internal")
+                && normalized_path != "/internal";
+            in_public_file || in_internal_file
+        }
+    }
+}
+
+/// Returns `true` if an anonymous caller on `zone` may list directory contents at `normalized_path`.
+#[must_use]
+pub fn anonymous_can_list_dir(zone: NetworkZone, normalized_path: &str) -> bool {
+    match zone {
+        NetworkZone::External => false,
+        NetworkZone::Internal => path_matches_dir_prefix(normalized_path, "/internal"),
+    }
+}
+
+/// Returns `true` if an anonymous caller on `zone` may traverse `normalized_path`
+/// (either listing `/internal` subtrees or seeing the traversable `/internal` branch from `/`).
+#[must_use]
+pub fn anonymous_can_traverse_dir(zone: NetworkZone, normalized_path: &str) -> bool {
+    match zone {
+        NetworkZone::External => false,
+        NetworkZone::Internal => {
+            normalized_path == "/" || path_matches_dir_prefix(normalized_path, "/internal")
+        }
+    }
 }
 
 /// Returns `true` if `dir_path` is readable directly OR sits strictly above at least one
@@ -235,10 +280,10 @@ pub fn can_traverse_dir(
         }
     }
 
-    // 2. Check built-in default roots for `member` (`/shared` and `/users/{handle}`).
+    // 2. Check built-in default roots for `member` (`/shared`, `/public`, `/internal`, and `/users/{handle}`).
     if !role.is_admin() {
         let home_prefix = format!("/users/{user_handle}");
-        for root in ["/shared", home_prefix.as_str()] {
+        for root in ["/shared", "/public", "/internal", home_prefix.as_str()] {
             if is_strict_ancestor(dir_path, root)
                 && effective_permission_for_principal(
                     role,
@@ -278,16 +323,20 @@ pub fn can_traverse_dir(
     false
 }
 
-/// Convenience wrapper checking traversal for an [`AuthContext`].
+/// Convenience wrapper checking traversal for an authenticated [`AuthContext`].
+/// Returns `false` for anonymous contexts (use [`anonymous_can_traverse_dir`] instead).
 #[must_use]
 pub fn can_traverse_dir_for_ctx(ctx: &AuthContext, dir_path: &str, rules: &[AclRule]) -> bool {
+    let Ok(principal) = ctx.require_authenticated() else {
+        return false;
+    };
     can_traverse_dir(
-        ctx.user_role(),
-        ctx.user_id(),
-        ctx.user_handle(),
+        principal.role,
+        principal.user_id,
+        principal.user_handle,
         dir_path,
         rules,
-        ctx.api_key_restriction(),
+        principal.api_key_restriction,
     )
 }
 

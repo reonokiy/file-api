@@ -147,12 +147,13 @@ pub async fn complete_upload(
         },
         || async {
             let completed = state.uploads.complete(&ctx, upload_id, req).await?;
+            let principal = ctx.require_authenticated()?;
 
             let _ = state
                 .audit
                 .record(AuditEntry {
-                    actor_type: ctx.actor_type(),
-                    actor_id: Some(ctx.actor_id()),
+                    actor_type: principal.actor_type,
+                    actor_id: Some(principal.actor_id),
                     action: if completed.overwritten {
                         "fs.overwrite".to_owned()
                     } else {

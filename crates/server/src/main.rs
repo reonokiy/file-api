@@ -1,7 +1,7 @@
 //! Main `file-api` server binary (`serve | worker | migrate | seed | export-openapi`).
 
 use anyhow::{Context, Result};
-use api::{api_router, build_openapi, download_router, AppState};
+use api::{api_router, build_openapi, download_router, internal_api_router, AppState};
 use cache::{FoyerSmallFileCache, SmallFileCache};
 use clap::{Parser, Subcommand};
 use file_api_core::{seed_defaults, AppConfig};
@@ -30,13 +30,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run control-plane (:8080), isolated download listener (:8081), and embedded worker.
+    /// Run external API (:8080), isolated download listener (:8081), optional internal API (:8082), and embedded worker.
     Serve,
     /// Run only the background PostgreSQL job worker (V1 split deployment).
     Worker,
     /// Apply pending database migrations and exit.
     Migrate,
-    /// Idempotently seed system directories (`/`, `/shared`, `/users`), quota row, and admin users.
+    /// Idempotently seed system directories (`/`, `/shared`, `/users`, `/public`, `/internal`), quota row, and admin users.
     Seed,
     /// Export OpenAPI 3.1 YAML specification without requiring Postgres or object storage.
     ExportOpenapi {
@@ -109,6 +109,11 @@ async fn main() -> Result<()> {
 async fn serve() -> Result<()> {
     init_tracing();
     let config = AppConfig::from_env().context("load configuration")?;
+    if config.has_default_dev_secrets() {
+        tracing::warn!(
+            "running with default development auth/signing secrets; set API_KEY_PEPPER, SESSION_PEPPER, and DOWNLOAD_SIGNING_SECRET in production"
+        );
+    }
     let pool = connect_pool(&config.database_url).await?;
 
     if env_flag("AUTO_MIGRATE", true) {
@@ -137,6 +142,7 @@ async fn serve() -> Result<()> {
     );
 
     let api_addr = config.api_addr.clone();
+    let internal_api_addr = config.internal_api_addr.clone();
     let download_addr = config.download_addr.clone();
     let worker_enabled = config.worker_enabled;
     let worker_cfg = build_worker_config(&config);
@@ -172,44 +178,100 @@ async fn serve() -> Result<()> {
     };
     #[cfg(not(feature = "embed-ui"))]
     let api_app = api_router(state.clone());
+
+    let internal_app = internal_api_addr.as_ref().map(|_| {
+        #[cfg(feature = "embed-ui")]
+        {
+            internal_api_router(state.clone()).fallback(embedded_ui::static_handler)
+        }
+        #[cfg(not(feature = "embed-ui"))]
+        {
+            internal_api_router(state.clone())
+        }
+    });
     let dl_app = download_router(state);
 
     let api_listener = TcpListener::bind(&api_addr)
         .await
-        .with_context(|| format!("bind control-plane listener on {api_addr}"))?;
+        .with_context(|| format!("bind external control-plane listener on {api_addr}"))?;
+    let internal_listener = match internal_api_addr.as_deref() {
+        Some(addr) => Some(
+            TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("bind internal control-plane listener on {addr}"))?,
+        ),
+        None => None,
+    };
     let dl_listener = TcpListener::bind(&download_addr)
         .await
         .with_context(|| format!("bind isolated download listener on {download_addr}"))?;
 
+    let bound_internal_addr = internal_listener
+        .as_ref()
+        .map(TcpListener::local_addr)
+        .transpose()?;
     tracing::info!(
         api_addr = %api_listener.local_addr()?,
+        internal_api_addr = ?bound_internal_addr,
         download_addr = %dl_listener.local_addr()?,
         worker_enabled,
         embed_ui = cfg!(feature = "embed-ui"),
         "file-api server listening"
     );
 
+    let mut server_handles = Vec::with_capacity(3);
     let api_token = shutdown.child_token();
+    server_handles.push((
+        "external control-plane",
+        tokio::spawn(async move {
+            axum::serve(api_listener, api_app)
+                .with_graceful_shutdown(async move { api_token.cancelled().await })
+                .await
+        }),
+    ));
+    if let (Some(listener), Some(app)) = (internal_listener, internal_app) {
+        let internal_token = shutdown.child_token();
+        server_handles.push((
+            "internal control-plane",
+            tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move { internal_token.cancelled().await })
+                    .await
+            }),
+        ));
+    }
     let dl_token = shutdown.child_token();
+    server_handles.push((
+        "download",
+        tokio::spawn(async move {
+            axum::serve(dl_listener, dl_app)
+                .with_graceful_shutdown(async move { dl_token.cancelled().await })
+                .await
+        }),
+    ));
 
-    let api_server = tokio::spawn(async move {
-        axum::serve(api_listener, api_app)
-            .with_graceful_shutdown(async move { api_token.cancelled().await })
-            .await
-    });
-    let dl_server = tokio::spawn(async move {
-        axum::serve(dl_listener, dl_app)
-            .with_graceful_shutdown(async move { dl_token.cancelled().await })
-            .await
-    });
-
-    let (api_res, dl_res) = tokio::join!(api_server, dl_server);
-    api_res
-        .context("control-plane server task panicked")?
-        .context("control-plane server failed")?;
-    dl_res
-        .context("download server task panicked")?
-        .context("download server failed")?;
+    let mut first_err: Option<anyhow::Error> = None;
+    for (label, handle) in server_handles {
+        match handle.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                if first_err.is_none() {
+                    first_err = Some(
+                        anyhow::Error::new(err).context(format!("{label} server failed")),
+                    );
+                }
+                shutdown.cancel();
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(
+                        anyhow::Error::new(err).context(format!("{label} server task panicked")),
+                    );
+                }
+                shutdown.cancel();
+            }
+        }
+    }
 
     tracing::info!("HTTP listeners drained; stopping worker and closing cache");
     shutdown.cancel();
@@ -221,6 +283,10 @@ async fn serve() -> Result<()> {
         tracing::warn!(error = %err, "cache close returned error during shutdown");
     }
     pool.close().await;
+
+    if let Some(err) = first_err {
+        return Err(err);
+    }
 
     tracing::info!("file-api server shut down cleanly");
     Ok(())
@@ -298,16 +364,7 @@ fn build_worker_config(config: &AppConfig) -> WorkerConfig {
 }
 
 fn should_seed_on_boot() -> bool {
-    if env_flag("SEED_ON_BOOT", false) {
-        return true;
-    }
-    ["OIDC_ADMIN_EMAILS", "ADMIN_BOOTSTRAP_EMAIL", "SEED_ADMIN_EMAIL"]
-        .iter()
-        .any(|name| {
-            std::env::var(name)
-                .ok()
-                .is_some_and(|v| !v.trim().is_empty())
-        })
+    env_flag("SEED_ON_BOOT", true)
 }
 
 fn env_flag(name: &str, default: bool) -> bool {

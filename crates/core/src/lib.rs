@@ -21,7 +21,8 @@ pub use admin::{AdminDashboardService, JobQueueCounts};
 pub use api_types;
 pub use audit::{redact_secrets, AuditEntry, AuditService};
 pub use auth::{
-    ApiKeyPrincipal, ApiKeyService, AuthContext, AuthService, SessionPrincipal,
+    ApiKeyPrincipal, ApiKeyService, AuthContext, AuthService, AuthenticatedPrincipal,
+    SessionPrincipal,
 };
 pub use cache;
 pub use config::{AppConfig, ConfigError, OidcConfig};
@@ -45,6 +46,7 @@ pub use jobs_enqueue::{
 };
 pub use oidc::{OidcCallbackResult, OidcService, OidcStartResult};
 pub use permissions::{
+    anonymous_can_list_dir, anonymous_can_read_file, anonymous_can_traverse_dir,
     can_traverse_dir, can_traverse_dir_for_ctx, effective_permission_for_ctx,
     effective_permission_for_principal, evaluate_permission, evaluate_permission_detailed,
     intersect_api_key_permission, AclRule, AclService, PermissionEvaluation,
@@ -609,6 +611,240 @@ mod tests {
         assert_eq!(
             signer.verify(&tampered, &sig, now),
             Err(CryptoError::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn member_defaults_and_traversal_include_public_and_internal() {
+        let alice_id = Uuid::now_v7();
+        for p in ["/public", "/public/img.png", "/internal", "/internal/docs/a.pdf"] {
+            assert_eq!(
+                evaluate_permission(Role::Member, alice_id, "alice", p, &[]),
+                Permission::Read,
+                "expected member read default on '{p}'"
+            );
+        }
+        assert_eq!(
+            evaluate_permission(Role::Member, alice_id, "alice", "/public2/x", &[]),
+            Permission::None
+        );
+        assert_eq!(
+            evaluate_permission(Role::Member, alice_id, "alice", "/internal2/x", &[]),
+            Permission::None
+        );
+        for d in ["/", "/public", "/internal", "/shared", "/users", "/users/alice"] {
+            assert!(
+                can_traverse_dir(Role::Member, alice_id, "alice", d, &[], None),
+                "expected member traversal on '{d}'"
+            );
+        }
+        // DB deny rule overrides built-in /public and /internal defaults for member.
+        let rules = vec![
+            make_role_rule("/public", Role::Member, Permission::None),
+            make_role_rule("/internal", Role::Member, Permission::None),
+        ];
+        assert_eq!(
+            evaluate_permission(Role::Member, alice_id, "alice", "/public/a.txt", &rules),
+            Permission::None
+        );
+        assert_eq!(
+            evaluate_permission(Role::Member, alice_id, "alice", "/internal/a.txt", &rules),
+            Permission::None
+        );
+    }
+
+    #[test]
+    fn anonymous_zone_permission_helpers_are_strict() {
+        use api_types::NetworkZone;
+
+        // External zone: file-only read under /public/...; zero listing/traversal.
+        assert!(anonymous_can_read_file(NetworkZone::External, "/public/logo.png"));
+        assert!(anonymous_can_read_file(NetworkZone::External, "/public/assets/logo.png"));
+        assert!(!anonymous_can_read_file(NetworkZone::External, "/public"));
+        assert!(!anonymous_can_read_file(NetworkZone::External, "/public2/x"));
+        assert!(!anonymous_can_read_file(NetworkZone::External, "/internal/doc.pdf"));
+        assert!(!anonymous_can_read_file(NetworkZone::External, "/shared/doc.pdf"));
+        assert!(!anonymous_can_read_file(NetworkZone::External, "/users/alice/doc.pdf"));
+
+        assert!(!anonymous_can_list_dir(NetworkZone::External, "/"));
+        assert!(!anonymous_can_list_dir(NetworkZone::External, "/public"));
+        assert!(!anonymous_can_list_dir(NetworkZone::External, "/internal"));
+
+        assert!(!anonymous_can_traverse_dir(NetworkZone::External, "/"));
+        assert!(!anonymous_can_traverse_dir(NetworkZone::External, "/public"));
+        assert!(!anonymous_can_traverse_dir(NetworkZone::External, "/internal"));
+
+        // Internal zone: read /public/... and /internal/... files; list /internal subtree; traverse / and /internal subtree.
+        assert!(anonymous_can_read_file(NetworkZone::Internal, "/public/logo.png"));
+        assert!(!anonymous_can_read_file(NetworkZone::Internal, "/public"));
+        assert!(anonymous_can_read_file(NetworkZone::Internal, "/internal/doc.pdf"));
+        assert!(anonymous_can_read_file(NetworkZone::Internal, "/internal/sub/doc.pdf"));
+        assert!(!anonymous_can_read_file(NetworkZone::Internal, "/internal"));
+        assert!(!anonymous_can_read_file(NetworkZone::Internal, "/internal2/doc.pdf"));
+        assert!(!anonymous_can_read_file(NetworkZone::Internal, "/shared/doc.pdf"));
+        assert!(!anonymous_can_read_file(NetworkZone::Internal, "/users/alice/doc.pdf"));
+
+        assert!(!anonymous_can_list_dir(NetworkZone::Internal, "/"));
+        assert!(!anonymous_can_list_dir(NetworkZone::Internal, "/public"));
+        assert!(!anonymous_can_list_dir(NetworkZone::Internal, "/shared"));
+        assert!(anonymous_can_list_dir(NetworkZone::Internal, "/internal"));
+        assert!(anonymous_can_list_dir(NetworkZone::Internal, "/internal/team"));
+
+        assert!(anonymous_can_traverse_dir(NetworkZone::Internal, "/"));
+        assert!(anonymous_can_traverse_dir(NetworkZone::Internal, "/internal"));
+        assert!(anonymous_can_traverse_dir(NetworkZone::Internal, "/internal/team"));
+        assert!(!anonymous_can_traverse_dir(NetworkZone::Internal, "/public"));
+        assert!(!anonymous_can_traverse_dir(NetworkZone::Internal, "/shared"));
+        assert!(!anonymous_can_traverse_dir(NetworkZone::Internal, "/users"));
+
+        // Anonymous AuthContext safety & 401 behavior.
+        let anon = AuthContext::Anonymous {
+            zone: NetworkZone::External,
+        };
+        assert!(anon.is_anonymous());
+        assert_eq!(anon.zone(), Some(NetworkZone::External));
+        assert!(anon.user_id().is_none());
+        assert!(anon.user_handle().is_none());
+        assert!(anon.user_role().is_none());
+        assert!(anon.actor_type().is_none());
+        assert!(anon.actor_id().is_none());
+        assert!(anon.actor_scope_key().is_none());
+        let unauth_status = api_types::AppError::unauthorized("x").http_status();
+        assert_eq!(
+            anon.require_authenticated().unwrap_err().http_status(),
+            unauth_status
+        );
+        assert_eq!(
+            anon.require_session().unwrap_err().http_status(),
+            unauth_status
+        );
+        assert_eq!(
+            anon.require_admin_session().unwrap_err().http_status(),
+            unauth_status
+        );
+        assert_eq!(
+            effective_permission_for_ctx(&anon, "/public/a.png", &[]),
+            Permission::None
+        );
+        assert!(!can_traverse_dir_for_ctx(&anon, "/", &[]));
+        assert_eq!(
+            FsService::resolve_path(&anon, "/me").unwrap_err().http_status(),
+            unauth_status
+        );
+        assert_eq!(
+            FsService::resolve_path(&anon, "/me/docs/a.txt")
+                .unwrap_err()
+                .http_status(),
+            unauth_status
+        );
+        assert_eq!(
+            FsService::resolve_path(&anon, "/public/logo.png").unwrap(),
+            "/public/logo.png"
+        );
+    }
+
+    #[test]
+    fn config_zone_helpers_and_default_secret_detection() {
+        use api_types::NetworkZone;
+
+        let mut cfg = AppConfig {
+            database_url: "postgres://u:p@127.0.0.1:5432/db".to_owned(),
+            api_addr: "0.0.0.0:8080".to_owned(),
+            internal_api_addr: Some("0.0.0.0:8082".to_owned()),
+            download_addr: "0.0.0.0:8081".to_owned(),
+            public_api_base_url: "https://files.example.com".to_owned(),
+            internal_api_base_url: Some("http://files.internal:8082".to_owned()),
+            public_admin_base_url: "https://admin.example.com".to_owned(),
+            internal_admin_base_url: "http://files.internal:8082".to_owned(),
+            public_download_base_url: "https://dl.example.com".to_owned(),
+            internal_download_base_url: "http://dl.internal:8081".to_owned(),
+            api_key_pepper: "dev-only-api-key-pepper-change-me-32bytes".to_owned(),
+            session_pepper: "custom-session-pepper-0123456789abcdef".to_owned(),
+            download_signing_secret: "custom-download-secret-0123456789abcd".to_owned(),
+            cookie_secure: true,
+            internal_cookie_secure: false,
+            cors_allowed_origins: vec![],
+            session_ttl_secs: 3600,
+            public_cache_max_age_secs: 300,
+            oidc_provider_name: "SSO".to_owned(),
+            oidc: Some(OidcConfig {
+                issuer_url: "https://idp.example.com".to_owned(),
+                client_id: "client".to_owned(),
+                client_secret: None,
+                redirect_uri: "https://admin.example.com/v1/auth/oidc/callback".to_owned(),
+                internal_redirect_uri: "http://files.internal:8082/v1/auth/oidc/callback"
+                    .to_owned(),
+                provider_name: "SSO".to_owned(),
+                scopes: "openid email profile".to_owned(),
+                admin_emails: vec![],
+                allowed_domains: vec![],
+                allow_any_user: false,
+                default_role: Role::Member,
+                allow_unverified_email: false,
+                end_session_enabled: false,
+            }),
+            seed_admin_emails: vec![],
+            system_quota_bytes: 1024,
+            default_user_quota_bytes: 512,
+            max_concurrent_pending_uploads: 5,
+            s3_internal_endpoint: "http://127.0.0.1:9000".to_owned(),
+            s3_public_endpoint: "http://localhost:9000".to_owned(),
+            s3_region: "us-west-004".to_owned(),
+            s3_access_key_id: "k".to_owned(),
+            s3_secret_access_key: "s".to_owned(),
+            s3_force_path_style: true,
+            s3_bucket: "bucket".to_owned(),
+            s3_timeout_secs: 5,
+            s3_io_timeout_secs: 10,
+            s3_max_retries: 1,
+            cache_dir: std::path::PathBuf::from("/tmp/cache"),
+            cache_memory_bytes: 1024,
+            cache_disk_bytes: 0,
+            cache_max_object_bytes: 512,
+            cache_file_size_bytes: 1024,
+            cache_direct_io: false,
+            cache_max_inflight_downloads: 4,
+            upload_max_single_bytes: 1024,
+            upload_presign_ttl_secs: 60,
+            download_url_ttl_secs: 60,
+            proxy_upload_enabled: true,
+            proxy_upload_max_bytes: 1024,
+            worker_enabled: false,
+            worker_concurrency: 1,
+            worker_poll_interval_ms: 1000,
+        };
+
+        assert!(cfg.has_default_dev_secrets());
+        cfg.api_key_pepper = "custom-api-key-pepper-0123456789abcdef".to_owned();
+        assert!(!cfg.has_default_dev_secrets());
+
+        assert_eq!(
+            cfg.admin_base_url(NetworkZone::External),
+            "https://admin.example.com"
+        );
+        assert_eq!(
+            cfg.admin_base_url(NetworkZone::Internal),
+            "http://files.internal:8082"
+        );
+        assert_eq!(
+            cfg.download_base_url(NetworkZone::External),
+            "https://dl.example.com"
+        );
+        assert_eq!(
+            cfg.download_base_url(NetworkZone::Internal),
+            "http://dl.internal:8081"
+        );
+        assert!(cfg.cookie_secure_for_zone(NetworkZone::External));
+        assert!(!cfg.cookie_secure_for_zone(NetworkZone::Internal));
+
+        let oidc = cfg.oidc.as_ref().unwrap();
+        assert_eq!(
+            oidc.redirect_uri_for_zone(NetworkZone::External),
+            "https://admin.example.com/v1/auth/oidc/callback"
+        );
+        assert_eq!(
+            oidc.redirect_uri_for_zone(NetworkZone::Internal),
+            "http://files.internal:8082/v1/auth/oidc/callback"
         );
     }
 

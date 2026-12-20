@@ -3,7 +3,7 @@
 use crate::error::ApiError;
 use crate::middleware::RequestIdExt;
 use crate::state::{AppState, CSRF_HEADER_NAME, IDEMPOTENCY_KEY_HEADER, SESSION_COOKIE_NAME};
-use api_types::AppError;
+use api_types::{AppError, NetworkZone};
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request};
 use axum::Json;
@@ -222,25 +222,7 @@ impl FromRequestParts<AppState> for FlexAuth {
         let meta = extract_request_meta(parts);
 
         if let Some(auth_val) = parts.headers.get(AUTHORIZATION) {
-            let raw = auth_val.to_str().map_err(|_| {
-                ApiError::with_context(
-                    AppError::unauthorized("invalid Authorization header"),
-                    meta.request_id.clone(),
-                    Some(meta.instance.clone()),
-                )
-            })?;
-            let token = raw.strip_prefix("Bearer ").map(str::trim).ok_or_else(|| {
-                ApiError::with_context(
-                    AppError::unauthorized("expected 'Authorization: Bearer <api_key>'"),
-                    meta.request_id.clone(),
-                    Some(meta.instance.clone()),
-                )
-            })?;
-            let principal = state
-                .auth
-                .authenticate_api_key(token)
-                .await
-                .map_err(|err| ApiError::with_context(err, meta.request_id, Some(meta.instance)))?;
+            let principal = authenticate_bearer_header(auth_val, state, &meta).await?;
             return Ok(Self(AuthContext::ApiKey(principal)));
         }
 
@@ -251,6 +233,80 @@ impl FromRequestParts<AppState> for FlexAuth {
 
         Ok(Self(AuthContext::Session(principal)))
     }
+}
+
+/// Fail-closed VFS extractor for read/download-url routes:
+/// - If `Authorization` header is present, authenticates as an API key (`401` on failure; never falls back).
+/// - Else if `file_api_session` cookie is present, authenticates as a session (`401` on failure;
+///   verifies `X-CSRF-Token` on mutating methods; never falls back).
+/// - Else returns `AuthContext::Anonymous { zone }` using the listener's `NetworkZone` extension
+///   (defaulting to `NetworkZone::External`).
+#[derive(Debug, Clone)]
+pub struct OptionalFlexAuth(pub AuthContext);
+
+impl FromRequestParts<AppState> for OptionalFlexAuth {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let meta = extract_request_meta(parts);
+
+        if let Some(auth_val) = parts.headers.get(AUTHORIZATION) {
+            let principal = authenticate_bearer_header(auth_val, state, &meta).await?;
+            return Ok(Self(AuthContext::ApiKey(principal)));
+        }
+
+        let jar = CookieJar::from_headers(&parts.headers);
+        if let Some(cookie) = jar.get(SESSION_COOKIE_NAME) {
+            let token = cookie.value().to_owned();
+            let principal = state
+                .auth
+                .authenticate_session(&token)
+                .await
+                .map_err(|err| {
+                    ApiError::with_context(err, meta.request_id.clone(), Some(meta.instance.clone()))
+                })?;
+            if is_mutating_method(&parts.method) {
+                verify_csrf_header(parts, state, &principal, &meta)?;
+            }
+            return Ok(Self(AuthContext::Session(principal)));
+        }
+
+        let zone = parts
+            .extensions
+            .get::<NetworkZone>()
+            .copied()
+            .unwrap_or(NetworkZone::External);
+        Ok(Self(AuthContext::Anonymous { zone }))
+    }
+}
+
+async fn authenticate_bearer_header(
+    auth_val: &http::HeaderValue,
+    state: &AppState,
+    meta: &RequestMeta,
+) -> Result<file_api_core::ApiKeyPrincipal, ApiError> {
+    let raw = auth_val.to_str().map_err(|_| {
+        ApiError::with_context(
+            AppError::unauthorized("invalid Authorization header"),
+            meta.request_id.clone(),
+            Some(meta.instance.clone()),
+        )
+    })?;
+    let token = raw.strip_prefix("Bearer ").map(str::trim).ok_or_else(|| {
+        ApiError::with_context(
+            AppError::unauthorized("expected 'Authorization: Bearer <api_key>'"),
+            meta.request_id.clone(),
+            Some(meta.instance.clone()),
+        )
+    })?;
+    state
+        .auth
+        .authenticate_api_key(token)
+        .await
+        .map_err(|err| ApiError::with_context(err, meta.request_id.clone(), Some(meta.instance.clone())))
 }
 
 async fn load_session_from_cookie(

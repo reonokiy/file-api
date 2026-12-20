@@ -1,4 +1,4 @@
-//! Idempotent bootstrap seeding for system directories (`/`, `/shared`, `/users`),
+//! Idempotent bootstrap seeding for system directories (`/`, `/shared`, `/users`, `/public`, `/internal`),
 //! `'system'` quota row, and pre-seeded admin users with handles and home directories.
 
 use crate::config::AppConfig;
@@ -15,13 +15,21 @@ pub struct SeedResult {
     pub admin_user_ids: Vec<UserId>,
 }
 
-/// Idempotently seeds `/`, `/shared`, `/users` (`is_system = true`), `'system'` quota usage row,
-/// and passwordless pre-authorized admin users (linked on first OIDC login by verified email).
+/// Idempotently seeds `/`, `/shared`, `/users`, `/public`, `/internal` (`is_system = true`),
+/// `'system'` quota usage row, and passwordless pre-authorized admin users (linked on first OIDC
+/// login by verified email).
 pub async fn seed_defaults(pool: &PgPool, config: &AppConfig) -> Result<SeedResult, AppError> {
     let mut tx = pool
         .begin()
         .await
         .map_err(|e| map_db_err(e, "begin seed transaction"))?;
+
+    // Serialize concurrent replica boots so seeding roots/quota/admins never hits 23505.
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(732_419_851_001_i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e, "acquire seed advisory lock"))?;
 
     // 1. Core system directories
     ensure_system_roots(&mut tx).await?;

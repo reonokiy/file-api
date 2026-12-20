@@ -138,6 +138,7 @@ impl UploadService {
         ctx: &AuthContext,
         req: UploadInitRequest,
     ) -> Result<UploadInitResponse, AppError> {
+        let principal = ctx.require_authenticated()?;
         let target_path = FsService::resolve_path(ctx, &req.path)?;
         if target_path == "/" {
             return Err(AppError::Conflict {
@@ -148,7 +149,7 @@ impl UploadService {
 
         let rules = self
             .acls
-            .load_rules_for_principal(ctx.user_role(), ctx.user_id())
+            .load_rules_for_principal(principal.role, principal.user_id)
             .await?;
         if !effective_permission_for_ctx(ctx, &target_path, &rules).can_write() {
             return Err(AppError::Forbidden {
@@ -219,7 +220,7 @@ impl UploadService {
             .reserve(
                 &mut tx,
                 ReserveQuotaParams {
-                    user_id: ctx.user_id(),
+                    user_id: principal.user_id,
                     upload_id,
                     size_bytes: size_i64,
                     system_quota_bytes: self.system_quota_bytes,
@@ -244,7 +245,7 @@ impl UploadService {
             "#,
         )
         .bind(upload_id)
-        .bind(ctx.user_id())
+        .bind(principal.user_id)
         .bind(&target_path)
         .bind(req.overwrite)
         .bind(&self.storage_bucket)
@@ -274,7 +275,7 @@ impl UploadService {
             Err(err) => {
                 let _ = self
                     .abort_and_release_tx(
-                        ctx.user_id(),
+                        principal.user_id,
                         upload_id,
                         size_i64,
                         &self.storage_bucket,
@@ -328,12 +329,13 @@ impl UploadService {
         upload_id: UploadId,
         req: UploadCompleteRequest,
     ) -> Result<UploadCompleteResponse, AppError> {
+        let principal = ctx.require_authenticated()?;
         let session = self.load_authorized_session(ctx, upload_id.as_uuid()).await?;
 
         // Re-verify write permission against current ACLs / API key constraints.
         let rules = self
             .acls
-            .load_rules_for_principal(ctx.user_role(), ctx.user_id())
+            .load_rules_for_principal(principal.role, principal.user_id)
             .await?;
         if !effective_permission_for_ctx(ctx, &session.target_path, &rules).can_write() {
             return Err(AppError::Forbidden {
@@ -811,6 +813,7 @@ impl UploadService {
         ctx: &AuthContext,
         upload_id: Uuid,
     ) -> Result<UploadSessionRow, AppError> {
+        let principal = ctx.require_authenticated()?;
         let row: UploadSessionRow = sqlx::query_as(
             r#"
             SELECT
@@ -828,7 +831,7 @@ impl UploadService {
         .map_err(|e| map_db_err(e, "load upload session"))?
         .ok_or_else(|| AppError::not_found("upload session not found"))?;
 
-        if row.user_id != ctx.user_id() && !ctx.user_role().is_admin() {
+        if row.user_id != principal.user_id && !principal.role.is_admin() {
             return Err(AppError::not_found("upload session not found"));
         }
         Ok(row)

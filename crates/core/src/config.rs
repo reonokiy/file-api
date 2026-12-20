@@ -1,6 +1,6 @@
 //! Runtime configuration loaded from environment variables.
 
-use api_types::Role;
+use api_types::{NetworkZone, Role};
 use cache::CacheConfig;
 use std::env;
 use std::path::PathBuf;
@@ -8,6 +8,10 @@ use std::str::FromStr;
 use std::time::Duration;
 use storage::StorageConfig;
 use thiserror::Error;
+
+const DEFAULT_DEV_API_KEY_PEPPER: &str = "dev-only-api-key-pepper-change-me-32bytes";
+const DEFAULT_DEV_SESSION_PEPPER: &str = "dev-only-session-pepper-change-me-32bytes";
+const DEFAULT_DEV_DOWNLOAD_SIGNING_SECRET: &str = "dev-only-download-signing-secret-change-me";
 
 /// Error returned when loading or validating [`AppConfig`].
 #[derive(Debug, Error)]
@@ -29,6 +33,7 @@ pub struct OidcConfig {
     pub client_id: String,
     pub client_secret: Option<String>,
     pub redirect_uri: String,
+    pub internal_redirect_uri: String,
     pub provider_name: String,
     pub scopes: String,
     pub admin_emails: Vec<String>,
@@ -39,6 +44,17 @@ pub struct OidcConfig {
     pub end_session_enabled: bool,
 }
 
+impl OidcConfig {
+    /// Returns the configured OIDC callback redirect URI for `zone`.
+    #[must_use]
+    pub fn redirect_uri_for_zone(&self, zone: NetworkZone) -> &str {
+        match zone {
+            NetworkZone::External => &self.redirect_uri,
+            NetworkZone::Internal => &self.internal_redirect_uri,
+        }
+    }
+}
+
 impl std::fmt::Debug for OidcConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OidcConfig")
@@ -46,6 +62,7 @@ impl std::fmt::Debug for OidcConfig {
             .field("client_id", &self.client_id)
             .field("has_client_secret", &self.client_secret.is_some())
             .field("redirect_uri", &self.redirect_uri)
+            .field("internal_redirect_uri", &self.internal_redirect_uri)
             .field("provider_name", &self.provider_name)
             .field("scopes", &self.scopes)
             .field("admin_emails", &self.admin_emails)
@@ -66,18 +83,24 @@ pub struct AppConfig {
 
     // HTTP Listeners
     pub api_addr: String,
+    pub internal_api_addr: Option<String>,
     pub download_addr: String,
     pub public_api_base_url: String,
+    pub internal_api_base_url: Option<String>,
     pub public_admin_base_url: String,
+    pub internal_admin_base_url: String,
     pub public_download_base_url: String,
+    pub internal_download_base_url: String,
 
     // Auth & Signing Secrets
     pub api_key_pepper: String,
     pub session_pepper: String,
     pub download_signing_secret: String,
     pub cookie_secure: bool,
+    pub internal_cookie_secure: bool,
     pub cors_allowed_origins: Vec<String>,
     pub session_ttl_secs: u64,
+    pub public_cache_max_age_secs: u64,
 
     // OIDC Auth (OIDC-only for both admin and member users)
     pub oidc_provider_name: String,
@@ -129,31 +152,43 @@ impl AppConfig {
         let database_url = required_env("DATABASE_URL")?;
 
         let api_addr = env_or("API_ADDR", "0.0.0.0:8080");
+        let internal_api_addr = parse_optional_addr("INTERNAL_API_ADDR", "0.0.0.0:8082");
         let download_addr = env_or("DOWNLOAD_ADDR", "0.0.0.0:8081");
         let public_api_base_url = trim_trailing_slash(env_any(
             &["PUBLIC_API_BASE_URL", "PUBLIC_API_URL"],
             "http://localhost:8080",
         ));
+        let internal_api_base_url = env_opt("INTERNAL_API_BASE_URL")
+            .map(|v| trim_trailing_slash(v.trim().to_owned()))
+            .or_else(|| {
+                internal_api_addr
+                    .as_ref()
+                    .map(|_| "http://localhost:8082".to_owned())
+            });
         let public_admin_base_url =
             trim_trailing_slash(env_or("PUBLIC_ADMIN_BASE_URL", &public_api_base_url));
+        let internal_admin_base_url = trim_trailing_slash(env_or(
+            "INTERNAL_ADMIN_BASE_URL",
+            internal_api_base_url
+                .as_deref()
+                .unwrap_or(&public_admin_base_url),
+        ));
         let public_download_base_url = trim_trailing_slash(env_any(
             &["PUBLIC_DOWNLOAD_BASE_URL", "PUBLIC_DOWNLOAD_URL"],
             "http://localhost:8081",
         ));
+        let internal_download_base_url =
+            trim_trailing_slash(env_or("INTERNAL_DOWNLOAD_BASE_URL", &public_download_base_url));
 
-        let api_key_pepper = env_or(
-            "API_KEY_PEPPER",
-            "dev-only-api-key-pepper-change-me-32bytes",
-        );
+        let api_key_pepper = env_or("API_KEY_PEPPER", DEFAULT_DEV_API_KEY_PEPPER);
         // Keep session HMAC domain-separated even when SESSION_PEPPER is omitted.
         let session_pepper = env_opt("SESSION_PEPPER")
             .unwrap_or_else(|| crate::crypto::derive_session_pepper_hex(&api_key_pepper));
-        let download_signing_secret = env_or(
-            "DOWNLOAD_SIGNING_SECRET",
-            "dev-only-download-signing-secret-change-me",
-        );
+        let download_signing_secret =
+            env_or("DOWNLOAD_SIGNING_SECRET", DEFAULT_DEV_DOWNLOAD_SIGNING_SECRET);
 
         let cookie_secure = parse_bool("COOKIE_SECURE", false)?;
+        let internal_cookie_secure = parse_bool("INTERNAL_COOKIE_SECURE", cookie_secure)?;
         let cors_allowed_origins = env_or("CORS_ALLOWED_ORIGINS", "http://localhost:5173")
             .split(',')
             .map(str::trim)
@@ -161,6 +196,7 @@ impl AppConfig {
             .map(ToOwned::to_owned)
             .collect();
         let session_ttl_secs = parse_num("SESSION_TTL_SECS", 24 * 60 * 60)?;
+        let public_cache_max_age_secs = parse_num("PUBLIC_CACHE_MAX_AGE_SECS", 300)?;
 
         let seed_admin_emails = parse_email_list_any(&[
             "OIDC_ADMIN_EMAILS",
@@ -175,6 +211,10 @@ impl AppConfig {
             let redirect_uri = env_or(
                 "OIDC_REDIRECT_URI",
                 &format!("{public_admin_base_url}/v1/auth/oidc/callback"),
+            );
+            let internal_redirect_uri = env_or(
+                "INTERNAL_OIDC_REDIRECT_URI",
+                &format!("{internal_admin_base_url}/v1/auth/oidc/callback"),
             );
             let scopes = env_or("OIDC_SCOPES", "openid email profile");
             let allowed_domains = parse_lower_list("OIDC_ALLOWED_DOMAINS");
@@ -192,6 +232,7 @@ impl AppConfig {
                 client_id,
                 client_secret,
                 redirect_uri,
+                internal_redirect_uri,
                 provider_name: oidc_provider_name.clone(),
                 scopes,
                 admin_emails: seed_admin_emails.clone(),
@@ -261,16 +302,22 @@ impl AppConfig {
         let cfg = Self {
             database_url,
             api_addr,
+            internal_api_addr,
             download_addr,
             public_api_base_url,
+            internal_api_base_url,
             public_admin_base_url,
+            internal_admin_base_url,
             public_download_base_url,
+            internal_download_base_url,
             api_key_pepper,
             session_pepper,
             download_signing_secret,
             cookie_secure,
+            internal_cookie_secure,
             cors_allowed_origins,
             session_ttl_secs,
+            public_cache_max_age_secs,
             oidc_provider_name,
             oidc,
             seed_admin_emails,
@@ -417,6 +464,62 @@ impl AppConfig {
     pub const fn session_ttl(&self) -> Duration {
         Duration::from_secs(self.session_ttl_secs)
     }
+
+    /// Returns the UI/admin base URL for the given listener zone.
+    #[must_use]
+    pub fn admin_base_url(&self, zone: NetworkZone) -> &str {
+        match zone {
+            NetworkZone::External => &self.public_admin_base_url,
+            NetworkZone::Internal => &self.internal_admin_base_url,
+        }
+    }
+
+    /// Returns the isolated download listener base URL for the given listener zone.
+    #[must_use]
+    pub fn download_base_url(&self, zone: NetworkZone) -> &str {
+        match zone {
+            NetworkZone::External => &self.public_download_base_url,
+            NetworkZone::Internal => &self.internal_download_base_url,
+        }
+    }
+
+    /// Returns whether cookies issued on `zone` should carry the `Secure` attribute.
+    #[must_use]
+    pub const fn cookie_secure_for_zone(&self, zone: NetworkZone) -> bool {
+        match zone {
+            NetworkZone::External => self.cookie_secure,
+            NetworkZone::Internal => self.internal_cookie_secure,
+        }
+    }
+
+    /// Returns `true` if any auth or download signing secret still holds a built-in dev default.
+    #[must_use]
+    pub fn has_default_dev_secrets(&self) -> bool {
+        self.api_key_pepper == DEFAULT_DEV_API_KEY_PEPPER
+            || self.session_pepper == DEFAULT_DEV_SESSION_PEPPER
+            || self.session_pepper
+                == crate::crypto::derive_session_pepper_hex(DEFAULT_DEV_API_KEY_PEPPER)
+            || self.download_signing_secret == DEFAULT_DEV_DOWNLOAD_SIGNING_SECRET
+    }
+}
+
+fn parse_optional_addr(name: &str, default: &str) -> Option<String> {
+    match env::var(name) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "none" | "off" | "disabled"
+                )
+            {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        Err(_) => Some(default.to_owned()),
+    }
 }
 
 fn required_env(name: &'static str) -> Result<String, ConfigError> {
@@ -505,6 +608,7 @@ fn leak_env_name(name: &str) -> &'static str {
         "S3_FORCE_PATH_STYLE" => "S3_FORCE_PATH_STYLE",
         "STORAGE_FORCE_PATH_STYLE" => "STORAGE_FORCE_PATH_STYLE",
         "COOKIE_SECURE" => "COOKIE_SECURE",
+        "INTERNAL_COOKIE_SECURE" => "INTERNAL_COOKIE_SECURE",
         "OIDC_ALLOW_ANY_USER" => "OIDC_ALLOW_ANY_USER",
         "OIDC_ALLOW_UNVERIFIED_EMAIL" => "OIDC_ALLOW_UNVERIFIED_EMAIL",
         "OIDC_END_SESSION_ENABLED" => "OIDC_END_SESSION_ENABLED",

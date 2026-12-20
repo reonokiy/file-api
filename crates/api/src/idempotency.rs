@@ -81,7 +81,13 @@ where
         return Ok(op().await?.into_response(false));
     };
 
-    let actor_scope = ctx.actor_scope_key();
+    let actor_scope = ctx.actor_scope_key().ok_or_else(|| {
+        ApiError::with_context(
+            AppError::unauthorized("authentication required"),
+            meta.request_id.clone(),
+            Some(meta.instance.clone()),
+        )
+    })?;
     let method = req_scope.method;
     let path_template = req_scope.path_template;
     let raw_body = req_scope.raw_body;

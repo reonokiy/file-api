@@ -8,7 +8,8 @@ use crate::db_err::{clamp_limit, i64_to_u64, map_db_err};
 use crate::users::user_home_path;
 use api_types::{
     ActorType, ApiKeyDto, ApiKeyEnvironment, ApiKeyId, AppError, AuthMeResponse,
-    CreateApiKeyRequest, CreateApiKeyResponse, IdCursor, PageResponse, Permission, Role, UserId,
+    CreateApiKeyRequest, CreateApiKeyResponse, IdCursor, NetworkZone, PageResponse, Permission,
+    Role, UserId,
 };
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -48,70 +49,129 @@ pub struct ApiKeyPrincipal {
     pub allowed_prefixes: Vec<String>,
 }
 
+/// Borrowed view of a guaranteed non-anonymous authenticated principal.
+#[derive(Debug, Clone, Copy)]
+pub struct AuthenticatedPrincipal<'a> {
+    pub role: Role,
+    pub user_id: Uuid,
+    pub user_handle: &'a str,
+    pub actor_type: ActorType,
+    pub actor_id: Uuid,
+    pub api_key_restriction: Option<(Permission, &'a [String])>,
+}
+
 /// Authentication context passed to VFS, upload, API-key, and admin services.
 #[derive(Debug, Clone)]
 pub enum AuthContext {
     Session(SessionPrincipal),
     ApiKey(ApiKeyPrincipal),
+    Anonymous { zone: NetworkZone },
 }
 
 impl AuthContext {
+    /// Returns `true` when the request carries no authenticated session or API key.
     #[must_use]
-    pub const fn user_id(&self) -> Uuid {
+    pub const fn is_anonymous(&self) -> bool {
+        matches!(self, Self::Anonymous { .. })
+    }
+
+    /// Returns the listener zone attached to an anonymous request context.
+    #[must_use]
+    pub const fn zone(&self) -> Option<NetworkZone> {
         match self {
-            Self::Session(s) => s.user_id,
-            Self::ApiKey(k) => k.user_id,
+            Self::Anonymous { zone } => Some(*zone),
+            Self::Session(_) | Self::ApiKey(_) => None,
         }
     }
 
     #[must_use]
-    pub fn user_handle(&self) -> &str {
+    pub const fn user_id(&self) -> Option<Uuid> {
         match self {
-            Self::Session(s) => &s.handle,
-            Self::ApiKey(k) => &k.user_handle,
+            Self::Session(s) => Some(s.user_id),
+            Self::ApiKey(k) => Some(k.user_id),
+            Self::Anonymous { .. } => None,
         }
     }
 
     #[must_use]
-    pub const fn user_role(&self) -> Role {
+    pub fn user_handle(&self) -> Option<&str> {
         match self {
-            Self::Session(s) => s.role,
-            Self::ApiKey(k) => k.user_role,
+            Self::Session(s) => Some(&s.handle),
+            Self::ApiKey(k) => Some(&k.user_handle),
+            Self::Anonymous { .. } => None,
         }
     }
 
     #[must_use]
-    pub const fn actor_type(&self) -> ActorType {
+    pub const fn user_role(&self) -> Option<Role> {
         match self {
-            Self::Session(_) => ActorType::User,
-            Self::ApiKey(_) => ActorType::ApiKey,
+            Self::Session(s) => Some(s.role),
+            Self::ApiKey(k) => Some(k.user_role),
+            Self::Anonymous { .. } => None,
         }
     }
 
     #[must_use]
-    pub const fn actor_id(&self) -> Uuid {
+    pub const fn actor_type(&self) -> Option<ActorType> {
         match self {
-            Self::Session(s) => s.user_id,
-            Self::ApiKey(k) => k.key_id,
+            Self::Session(_) => Some(ActorType::User),
+            Self::ApiKey(_) => Some(ActorType::ApiKey),
+            Self::Anonymous { .. } => None,
         }
     }
 
-    /// Stable string identifier for scoping idempotency keys per actor.
     #[must_use]
-    pub fn actor_scope_key(&self) -> String {
-        format!("{}:{}", self.actor_type().as_str(), self.actor_id())
+    pub const fn actor_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Session(s) => Some(s.user_id),
+            Self::ApiKey(k) => Some(k.key_id),
+            Self::Anonymous { .. } => None,
+        }
+    }
+
+    /// Stable string identifier for scoping idempotency keys per authenticated actor.
+    #[must_use]
+    pub fn actor_scope_key(&self) -> Option<String> {
+        Some(format!(
+            "{}:{}",
+            self.actor_type()?.as_str(),
+            self.actor_id()?
+        ))
     }
 
     /// Returns API key narrowing constraints `(permission, allowed_prefixes)` when authenticated via API key.
     #[must_use]
     pub fn api_key_restriction(&self) -> Option<(Permission, &[String])> {
         match self {
-            Self::Session(_) => None,
+            Self::Session(_) | Self::Anonymous { .. } => None,
             Self::ApiKey(k) => Some((k.permission, k.allowed_prefixes.as_slice())),
         }
     }
 
-    /// Requires a human session (rejects API keys).
+    /// Requires either a human session or an API key; returns `401 Unauthorized` for `Anonymous`.
+    pub fn require_authenticated(&self) -> Result<AuthenticatedPrincipal<'_>, AppError> {
+        match self {
+            Self::Session(s) => Ok(AuthenticatedPrincipal {
+                role: s.role,
+                user_id: s.user_id,
+                user_handle: &s.handle,
+                actor_type: ActorType::User,
+                actor_id: s.user_id,
+                api_key_restriction: None,
+            }),
+            Self::ApiKey(k) => Ok(AuthenticatedPrincipal {
+                role: k.user_role,
+                user_id: k.user_id,
+                user_handle: &k.user_handle,
+                actor_type: ActorType::ApiKey,
+                actor_id: k.key_id,
+                api_key_restriction: Some((k.permission, k.allowed_prefixes.as_slice())),
+            }),
+            Self::Anonymous { .. } => Err(AppError::unauthorized("authentication required")),
+        }
+    }
+
+    /// Requires a human session (`401` for `Anonymous`, `403 session_required` for API keys).
     pub fn require_session(&self) -> Result<&SessionPrincipal, AppError> {
         match self {
             Self::Session(s) => Ok(s),
@@ -119,11 +179,13 @@ impl AuthContext {
                 code: "session_required",
                 message: "API keys are not permitted to access this endpoint".to_owned(),
             }),
+            Self::Anonymous { .. } => Err(AppError::unauthorized("authentication required")),
         }
     }
 
     /// Requires an active human session with `Role::Admin`.
-    /// Rejects API keys with `403 admin_session_required` and members with `403 insufficient_role`.
+    /// Returns `401` for `Anonymous`, `403 admin_session_required` for API keys, and
+    /// `403 insufficient_role` for members.
     pub fn require_admin_session(&self) -> Result<&SessionPrincipal, AppError> {
         let session = match self {
             Self::Session(s) => s,
@@ -132,6 +194,9 @@ impl AuthContext {
                     code: "admin_session_required",
                     message: "API keys are not permitted to access admin endpoints".to_owned(),
                 });
+            }
+            Self::Anonymous { .. } => {
+                return Err(AppError::unauthorized("authentication required"));
             }
         };
         if !session.role.is_admin() {
@@ -151,6 +216,8 @@ pub struct AuthService {
     api_key_pepper: Vec<u8>,
     session_pepper: Vec<u8>,
     session_ttl: Duration,
+    public_api_base_url: String,
+    internal_api_base_url: Option<String>,
 }
 
 impl std::fmt::Debug for AuthService {
@@ -170,12 +237,16 @@ impl AuthService {
         api_key_pepper: impl Into<Vec<u8>>,
         session_pepper: impl Into<Vec<u8>>,
         session_ttl: Duration,
+        public_api_base_url: String,
+        internal_api_base_url: Option<String>,
     ) -> Self {
         Self {
             pool,
             api_key_pepper: api_key_pepper.into(),
             session_pepper: session_pepper.into(),
             session_ttl,
+            public_api_base_url,
+            internal_api_base_url,
         }
     }
 
@@ -183,6 +254,7 @@ impl AuthService {
     pub async fn create_session_for_user(
         &self,
         user_id: Uuid,
+        zone: NetworkZone,
         ip: Option<&str>,
         user_agent: Option<&str>,
     ) -> Result<(AuthMeResponse, String, DateTime<Utc>), AppError> {
@@ -269,6 +341,9 @@ impl AuthService {
             reserved_bytes: i64_to_u64(user.reserved_bytes),
             file_count: i64_to_u64(user.file_count),
             csrf_token,
+            network_zone: zone,
+            public_api_base_url: self.public_api_base_url.clone(),
+            internal_api_base_url: self.internal_api_base_url.clone(),
         };
         Ok((me, raw_token, expires_at))
     }
@@ -408,7 +483,7 @@ impl AuthService {
 
     /// Converts an authenticated session principal to [`AuthMeResponse`].
     #[must_use]
-    pub fn me(&self, principal: &SessionPrincipal) -> AuthMeResponse {
+    pub fn me(&self, principal: &SessionPrincipal, zone: NetworkZone) -> AuthMeResponse {
         AuthMeResponse {
             user_id: UserId::from_uuid(principal.user_id),
             email: principal.email.clone(),
@@ -421,6 +496,9 @@ impl AuthService {
             reserved_bytes: i64_to_u64(principal.reserved_bytes),
             file_count: i64_to_u64(principal.file_count),
             csrf_token: principal.csrf_token.clone(),
+            network_zone: zone,
+            public_api_base_url: self.public_api_base_url.clone(),
+            internal_api_base_url: self.internal_api_base_url.clone(),
         }
     }
 

@@ -8,8 +8,8 @@ use crate::extractors::{
 use crate::idempotency::{run_idempotent_json, IdempotencyRequest, JsonMutationOutput};
 use crate::state::AppState;
 use api_types::{
-    ApiKeyDto, ApiKeyId, AppError, AuditOutcome, CreateApiKeyRequest, CreateApiKeyResponse,
-    PageResponse, ProblemDetails,
+    ActorType, ApiKeyDto, ApiKeyId, AppError, AuditOutcome, CreateApiKeyRequest,
+    CreateApiKeyResponse, PageResponse, ProblemDetails,
 };
 use axum::body::Bytes;
 use axum::extract::State;
@@ -82,6 +82,7 @@ pub async fn create_api_key(
     OptionalIdempotencyKey(idem_key): OptionalIdempotencyKey,
     raw_body: Bytes,
 ) -> Result<Response, ApiError> {
+    let actor_user_id = principal.user_id;
     let ctx = AuthContext::Session(principal);
     let req: CreateApiKeyRequest = serde_json::from_slice(&raw_body).map_err(|err| {
         ApiError::with_context(
@@ -106,8 +107,8 @@ pub async fn create_api_key(
             let _ = state
                 .audit
                 .record(AuditEntry {
-                    actor_type: ctx.actor_type(),
-                    actor_id: Some(ctx.actor_id()),
+                    actor_type: ActorType::User,
+                    actor_id: Some(actor_user_id),
                     action: "api_key.create".to_owned(),
                     resource_type: "api_key".to_owned(),
                     resource_id: Some(created.api_key.id.as_uuid()),
@@ -155,6 +156,7 @@ pub async fn revoke_api_key(
     meta: RequestMeta,
     AppPath(key_id): AppPath<ApiKeyId>,
 ) -> Result<StatusCode, ApiError> {
+    let actor_user_id = principal.user_id;
     let ctx = AuthContext::Session(principal);
     let dto = state
         .api_keys
@@ -165,8 +167,8 @@ pub async fn revoke_api_key(
     let _ = state
         .audit
         .record(AuditEntry {
-            actor_type: ctx.actor_type(),
-            actor_id: Some(ctx.actor_id()),
+            actor_type: ActorType::User,
+            actor_id: Some(actor_user_id),
             action: "api_key.revoke".to_owned(),
             resource_type: "api_key".to_owned(),
             resource_id: Some(dto.id.as_uuid()),

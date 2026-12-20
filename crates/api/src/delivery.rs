@@ -23,6 +23,7 @@ pub struct ServeOptions<'a> {
     pub filename: &'a str,
     pub same_origin: bool,
     pub is_head: bool,
+    pub cache_control: &'a str,
 }
 
 /// Serves an already-authorized active file node with:
@@ -45,7 +46,7 @@ pub async fn serve_resolved_node(
         .unwrap_or("application/octet-stream");
     let eff_disp = effective_disposition(opts.requested_disp, content_type, opts.same_origin);
     let content_disposition = build_content_disposition(eff_disp, opts.filename);
-    let cache_control = "private, max-age=300";
+    let cache_control = opts.cache_control;
 
     // Conditional GET (`If-None-Match`) -> 304 Not Modified.
     if let Some(inm) = request_headers

@@ -81,12 +81,14 @@ impl AppState {
     ) -> Self {
         let config = Arc::new(config);
         let signer = DownloadUrlSigner::new(config.download_signing_secret.as_bytes());
-        let auth = AuthService::new(
-            pool.clone(),
-            config.api_key_pepper.as_bytes(),
-            config.session_pepper.as_bytes(),
-            config.session_ttl(),
-        );
+    let auth = AuthService::new(
+        pool.clone(),
+        config.api_key_pepper.as_bytes(),
+        config.session_pepper.as_bytes(),
+        config.session_ttl(),
+        config.public_api_base_url.clone(),
+        config.internal_api_base_url.clone(),
+    );
         let oidc = OidcService::new(
             pool.clone(),
             auth.clone(),
@@ -105,7 +107,6 @@ impl AppState {
             acls.clone(),
             signer.clone(),
             config.s3_bucket.clone(),
-            config.public_download_base_url.clone(),
             config.download_url_ttl(),
             config.system_quota_bytes,
             config.max_concurrent_pending_uploads,

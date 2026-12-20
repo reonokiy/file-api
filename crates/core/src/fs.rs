@@ -17,13 +17,14 @@ use crate::jobs_enqueue::{
     enqueue_job, BlobHardDeletePayload, DEFAULT_MAX_ATTEMPTS, JOB_BLOB_HARD_DELETE,
 };
 use crate::permissions::{
+    anonymous_can_list_dir, anonymous_can_read_file, anonymous_can_traverse_dir,
     can_traverse_dir_for_ctx, effective_permission_for_ctx, AclService,
 };
 use crate::quota::{QuotaService, ReserveQuotaParams};
 use api_types::{
     AppError, ChecksumSource, ContentDisposition, DeleteNodeResponse, DeletionReason,
-    DeliveryMode, DownloadUrlRequest, DownloadUrlResponse, FsListResponse, FsNodeDto, NodeId,
-    NodeKind, NodeStatus, PageMeta, UserId,
+    DeliveryMode, DownloadUrlRequest, DownloadUrlResponse, FsListResponse, FsNodeDto,
+    NetworkZone, NodeId, NodeKind, NodeStatus, PageMeta, Permission, UserId,
 };
 use bytes::Bytes;
 use cache::{CacheKey, SmallFileCache};
@@ -190,7 +191,10 @@ pub(crate) async fn ensure_dir_tree_tx(
         }
 
         let (parent_path, name) = split_parent_and_name(&anc);
-        let is_system = matches!(anc.as_str(), "/" | "/shared" | "/users");
+        let is_system = matches!(
+            anc.as_str(),
+            "/" | "/shared" | "/users" | "/public" | "/internal"
+        );
         sqlx::query(
             r#"
             INSERT INTO fs_nodes (
@@ -271,7 +275,6 @@ pub struct FsService {
     quota: QuotaService,
     signer: DownloadUrlSigner,
     storage_bucket: String,
-    public_download_base_url: String,
     default_download_ttl: Duration,
     system_quota_bytes: i64,
     max_concurrent_pending_uploads: i32,
@@ -283,7 +286,6 @@ impl std::fmt::Debug for FsService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FsService")
             .field("storage_bucket", &self.storage_bucket)
-            .field("public_download_base_url", &self.public_download_base_url)
             .field("proxy_upload_enabled", &self.proxy_upload_enabled)
             .field("proxy_upload_max_bytes", &self.proxy_upload_max_bytes)
             .finish()
@@ -300,7 +302,6 @@ impl FsService {
         acls: AclService,
         signer: DownloadUrlSigner,
         storage_bucket: String,
-        public_download_base_url: String,
         default_download_ttl: Duration,
         system_quota_bytes: i64,
         max_concurrent_pending_uploads: i32,
@@ -315,7 +316,6 @@ impl FsService {
             quota: QuotaService::new(),
             signer,
             storage_bucket,
-            public_download_base_url: public_download_base_url.trim_end_matches('/').to_owned(),
             default_download_ttl,
             system_quota_bytes,
             max_concurrent_pending_uploads,
@@ -325,13 +325,23 @@ impl FsService {
     }
 
     /// Normalizes `raw_path` and resolves `/me` / `/me/...` to `/users/{handle}[/...]`.
+    /// Rejects `/me` and `/me/...` with `401 Unauthorized` for anonymous callers.
     pub fn resolve_path(ctx: &AuthContext, raw_path: &str) -> Result<String, AppError> {
         let norm = normalize_fs_path(raw_path).map_err(|e| AppError::bad_request(e.to_string()))?;
-        Ok(resolve_me_path(&norm, ctx.user_handle()))
+        if norm == "/me" || norm.starts_with("/me/") {
+            let principal = ctx.require_authenticated()?;
+            return Ok(resolve_me_path(&norm, principal.user_handle));
+        }
+        match ctx.user_handle() {
+            Some(handle) => Ok(resolve_me_path(&norm, handle)),
+            None => Ok(norm),
+        }
     }
 
     /// Lists entries inside a directory, hiding unreadable siblings while preserving
     /// navigation along ancestor branches that lead to readable descendants.
+    /// Anonymous callers on `External` always get `401`; on `Internal` they may list
+    /// `/` (revealing only `/internal`) and `/internal` subtrees (excluding expired files).
     pub async fn list(
         &self,
         ctx: &AuthContext,
@@ -341,18 +351,35 @@ impl FsService {
     ) -> Result<FsListResponse, AppError> {
         let path = Self::resolve_path(ctx, raw_path)?;
         let limit = clamp_limit(limit);
-        let rules = self
-            .acls
-            .load_rules_for_principal(ctx.user_role(), ctx.user_id())
-            .await?;
 
-        let effective_permission = effective_permission_for_ctx(ctx, &path, &rules);
-        if !can_traverse_dir_for_ctx(ctx, &path, &rules) {
-            return Err(AppError::Forbidden {
-                code: "permission_denied",
-                message: format!("read access denied for '{path}'"),
-            });
-        }
+        let (anon_zone, rules, effective_permission) = match ctx {
+            AuthContext::Anonymous { zone } => {
+                if !anonymous_can_traverse_dir(*zone, &path) {
+                    return Err(AppError::unauthorized("authentication required"));
+                }
+                let eff = if anonymous_can_list_dir(*zone, &path) {
+                    Permission::Read
+                } else {
+                    Permission::None
+                };
+                (Some(*zone), Vec::new(), eff)
+            }
+            _ => {
+                let principal = ctx.require_authenticated()?;
+                let rules = self
+                    .acls
+                    .load_rules_for_principal(principal.role, principal.user_id)
+                    .await?;
+                let effective_permission = effective_permission_for_ctx(ctx, &path, &rules);
+                if !can_traverse_dir_for_ctx(ctx, &path, &rules) {
+                    return Err(AppError::Forbidden {
+                        code: "permission_denied",
+                        message: format!("read access denied for '{path}'"),
+                    });
+                }
+                (None, rules, effective_permission)
+            }
+        };
 
         let target_kind: Option<String> = sqlx::query_scalar(
             "SELECT kind FROM fs_nodes WHERE path = $1 AND status = 'active'",
@@ -381,6 +408,7 @@ impl FsService {
             None => None,
         };
 
+        let is_anonymous = anon_zone.is_some();
         let target_count = (limit as usize) + 1;
         let batch_size = i64::from(limit).clamp(50, 200);
         let mut visible: Vec<FsNodeDto> = Vec::with_capacity(target_count);
@@ -397,18 +425,20 @@ impl FsService {
                 FROM fs_nodes
                 WHERE parent_path = $1
                   AND status = 'active'
+                  AND (NOT $5::bool OR expires_at IS NULL OR expires_at > now())
                   AND ($2::text IS NULL OR (kind, name) > ($2, $3))
                 ORDER BY kind ASC, name ASC
                 LIMIT $4
                 "#,
             )
-                .bind(&path)
-                .bind(last_cursor.as_ref().map(|c| c.kind.as_str()))
-                .bind(last_cursor.as_ref().map(|c| c.name.as_str()))
-                .bind(batch_size)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| map_db_err(e, "list directory entries"))?;
+            .bind(&path)
+            .bind(last_cursor.as_ref().map(|c| c.kind.as_str()))
+            .bind(last_cursor.as_ref().map(|c| c.name.as_str()))
+            .bind(batch_size)
+            .bind(is_anonymous)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_db_err(e, "list directory entries"))?;
 
             let fetched_len = rows.len();
             if fetched_len == 0 {
@@ -417,13 +447,31 @@ impl FsService {
 
             for row in rows {
                 last_cursor = Some(FsListCursor::new(row.kind.clone(), row.name.clone()));
-                let allowed = if row.kind == "dir" {
-                    can_traverse_dir_for_ctx(ctx, &row.path, &rules)
-                } else {
-                    effective_permission_for_ctx(ctx, &row.path, &rules).can_read()
+                let allowed = match anon_zone {
+                    Some(zone) => {
+                        if path == "/" {
+                            row.kind == "dir"
+                                && row.path == "/internal"
+                                && anonymous_can_traverse_dir(zone, &row.path)
+                        } else {
+                            anonymous_can_list_dir(zone, &path)
+                        }
+                    }
+                    None => {
+                        if row.kind == "dir" {
+                            can_traverse_dir_for_ctx(ctx, &row.path, &rules)
+                        } else {
+                            effective_permission_for_ctx(ctx, &row.path, &rules).can_read()
+                        }
+                    }
                 };
                 if allowed {
-                    visible.push(row.into_dto()?);
+                    let dto = if is_anonymous {
+                        sanitize_node_for_anonymous(row.into_dto()?)
+                    } else {
+                        row.into_dto()?
+                    };
+                    visible.push(dto);
                     if visible.len() >= target_count {
                         break;
                     }
@@ -460,15 +508,23 @@ impl FsService {
     }
 
     /// Returns metadata and strong ETag for a file or directory node.
+    /// Anonymous callers are restricted strictly by listener zone (file-only under `/public/...`,
+    /// dirs and files under `/internal` on `Internal`, `401` elsewhere, `404` for missing/expired).
     pub async fn stat(
         &self,
         ctx: &AuthContext,
         raw_path: &str,
     ) -> Result<(FsNodeDto, String), AppError> {
         let path = Self::resolve_path(ctx, raw_path)?;
+
+        if let AuthContext::Anonymous { zone } = ctx {
+            return self.stat_anonymous(*zone, &path).await;
+        }
+
+        let principal = ctx.require_authenticated()?;
         let rules = self
             .acls
-            .load_rules_for_principal(ctx.user_role(), ctx.user_id())
+            .load_rules_for_principal(principal.role, principal.user_id)
             .await?;
 
         let row: FsNodeRow = sqlx::query_as(
@@ -487,16 +543,16 @@ impl FsService {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| map_db_err(e, "stat node"))?
-            .ok_or_else(|| {
-                if !can_traverse_dir_for_ctx(ctx, &path, &rules) {
-                    AppError::Forbidden {
-                        code: "permission_denied",
-                        message: format!("access denied for '{path}'"),
-                    }
-                } else {
-                    AppError::not_found(format!("path '{path}' not found"))
+        .ok_or_else(|| {
+            if !can_traverse_dir_for_ctx(ctx, &path, &rules) {
+                AppError::Forbidden {
+                    code: "permission_denied",
+                    message: format!("access denied for '{path}'"),
                 }
-            })?;
+            } else {
+                AppError::not_found(format!("path '{path}' not found"))
+            }
+        })?;
 
         let allowed = if row.kind == "dir" {
             can_traverse_dir_for_ctx(ctx, &path, &rules)
@@ -512,6 +568,45 @@ impl FsService {
 
         let etag = format_node_etag(row.id, row.version);
         Ok((row.into_dto()?, etag))
+    }
+
+    async fn stat_anonymous(
+        &self,
+        zone: NetworkZone,
+        path: &str,
+    ) -> Result<(FsNodeDto, String), AppError> {
+        let can_list_here = anonymous_can_list_dir(zone, path);
+        let can_read_file_here = anonymous_can_read_file(zone, path);
+
+        if !can_list_here && !can_read_file_here {
+            return Err(AppError::unauthorized("authentication required"));
+        }
+
+        let file_only = !can_list_here;
+        let row: FsNodeRow = sqlx::query_as(
+            r#"
+            SELECT
+                id, kind, path, parent_path, name, owner_user_id, is_system,
+                storage_bucket, object_key, storage_version_id, content_type,
+                size_bytes, etag, checksum_sha256, checksum_verified, checksum_source,
+                metadata, status, deletion_reason, version, expires_at,
+                created_at, updated_at, deleted_at
+            FROM fs_nodes
+            WHERE path = $1
+              AND status = 'active'
+              AND (NOT $2::bool OR kind = 'file')
+              AND (expires_at IS NULL OR expires_at > now())
+            "#,
+        )
+        .bind(path)
+        .bind(file_only)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_db_err(e, "stat node (anonymous)"))?
+        .ok_or_else(|| AppError::not_found(format!("path '{path}' not found")))?;
+
+        let etag = format_node_etag(row.id, row.version);
+        Ok((sanitize_node_for_anonymous(row.into_dto()?), etag))
     }
 
     /// Conditional stat helper returning `Ok(None)` when `If-None-Match` matches (`304`).
@@ -532,13 +627,14 @@ impl FsService {
 
     /// Creates a directory (and any missing parent directories) idempotently.
     pub async fn mkdir(&self, ctx: &AuthContext, raw_path: &str) -> Result<FsNodeDto, AppError> {
+        let principal = ctx.require_authenticated()?;
         let path = Self::resolve_path(ctx, raw_path)?;
         if path == "/" {
             return Err(AppError::bad_request("cannot mkdir root '/'"));
         }
         let rules = self
             .acls
-            .load_rules_for_principal(ctx.user_role(), ctx.user_id())
+            .load_rules_for_principal(principal.role, principal.user_id)
             .await?;
 
         if !effective_permission_for_ctx(ctx, &path, &rules).can_write() {
@@ -554,7 +650,7 @@ impl FsService {
             .await
             .map_err(|e| map_db_err(e, "begin mkdir tx"))?;
 
-        ensure_dir_tree_tx(&mut tx, &path, Some(ctx.user_id())).await?;
+        ensure_dir_tree_tx(&mut tx, &path, Some(principal.user_id)).await?;
 
         let row: FsNodeRow = sqlx::query_as(
             r#"
@@ -587,6 +683,7 @@ impl FsService {
         to_raw: &str,
         overwrite: bool,
     ) -> Result<FsNodeDto, AppError> {
+        let principal = ctx.require_authenticated()?;
         let from_path = Self::resolve_path(ctx, from_raw)?;
         let to_path = Self::resolve_path(ctx, to_raw)?;
 
@@ -599,7 +696,7 @@ impl FsService {
 
         let rules = self
             .acls
-            .load_rules_for_principal(ctx.user_role(), ctx.user_id())
+            .load_rules_for_principal(principal.role, principal.user_id)
             .await?;
 
         let (from_parent, _) = split_parent_and_name(&from_path);
@@ -698,7 +795,7 @@ impl FsService {
         }
 
         if let Some(ref dest_parent) = to_parent {
-            ensure_dir_tree_tx(&mut tx, dest_parent, Some(ctx.user_id())).await?;
+            ensure_dir_tree_tx(&mut tx, dest_parent, Some(principal.user_id)).await?;
         }
 
         let mut cache_to_evict = None;
@@ -812,6 +909,7 @@ impl FsService {
         raw_path: &str,
         recursive: bool,
     ) -> Result<DeleteNodeResponse, AppError> {
+        let principal = ctx.require_authenticated()?;
         let path = Self::resolve_path(ctx, raw_path)?;
         if path == "/" {
             return Err(AppError::Forbidden {
@@ -822,7 +920,7 @@ impl FsService {
 
         let rules = self
             .acls
-            .load_rules_for_principal(ctx.user_role(), ctx.user_id())
+            .load_rules_for_principal(principal.role, principal.user_id)
             .await?;
         if !effective_permission_for_ctx(ctx, &path, &rules).can_write() {
             return Err(AppError::Forbidden {
@@ -985,6 +1083,7 @@ impl FsService {
         ctx: &AuthContext,
         req: PutContentRequest,
     ) -> Result<(FsNodeDto, bool), AppError> {
+        let principal = ctx.require_authenticated()?;
         if !self.proxy_upload_enabled {
             return Err(AppError::Forbidden {
                 code: "proxy_upload_disabled",
@@ -1002,7 +1101,7 @@ impl FsService {
 
         let rules = self
             .acls
-            .load_rules_for_principal(ctx.user_role(), ctx.user_id())
+            .load_rules_for_principal(principal.role, principal.user_id)
             .await?;
         if !effective_permission_for_ctx(ctx, &target_path, &rules).can_write() {
             return Err(AppError::Forbidden {
@@ -1086,7 +1185,7 @@ impl FsService {
             .reserve(
                 &mut tx,
                 ReserveQuotaParams {
-                    user_id: ctx.user_id(),
+                    user_id: principal.user_id,
                     upload_id,
                     size_bytes: size_i64,
                     system_quota_bytes: self.system_quota_bytes,
@@ -1113,7 +1212,7 @@ impl FsService {
             "#,
         )
         .bind(upload_id)
-        .bind(ctx.user_id())
+        .bind(principal.user_id)
         .bind(&target_path)
         .bind(req.overwrite)
         .bind(&self.storage_bucket)
@@ -1140,8 +1239,13 @@ impl FsService {
         {
             Ok(meta) => meta,
             Err(err) => {
-                self.abort_proxy_reservation(ctx.user_id(), upload_id, size_i64, "proxy_put_failed")
-                    .await;
+                self.abort_proxy_reservation(
+                    principal.user_id,
+                    upload_id,
+                    size_i64,
+                    "proxy_put_failed",
+                )
+                .await;
                 return Err(map_storage_err(err, "proxy put_bytes"));
             }
         };
@@ -1170,8 +1274,13 @@ impl FsService {
                     .storage
                     .hard_delete_all_versions(&self.storage_bucket, &object_key)
                     .await;
-                self.abort_proxy_reservation(ctx.user_id(), upload_id, size_i64, "proxy_tx_failed")
-                    .await;
+                self.abort_proxy_reservation(
+                    principal.user_id,
+                    upload_id,
+                    size_i64,
+                    "proxy_tx_failed",
+                )
+                .await;
                 return Err(map_db_err(err, "begin put_content finalize tx"));
             }
         };
@@ -1203,14 +1312,19 @@ impl FsService {
 
         let (parent_path, name) = split_parent_and_name(&target_path);
         if let Some(ref parent) = parent_path {
-            if let Err(err) = ensure_dir_tree_tx(&mut tx, parent, Some(ctx.user_id())).await {
+            if let Err(err) = ensure_dir_tree_tx(&mut tx, parent, Some(principal.user_id)).await {
                 let _ = tx.rollback().await;
                 let _ = self
                     .storage
                     .hard_delete_all_versions(&self.storage_bucket, &object_key)
                     .await;
-                self.abort_proxy_reservation(ctx.user_id(), upload_id, size_i64, "parent_is_file")
-                    .await;
+                self.abort_proxy_reservation(
+                    principal.user_id,
+                    upload_id,
+                    size_i64,
+                    "parent_is_file",
+                )
+                .await;
                 return Err(err);
             }
         }
@@ -1242,7 +1356,7 @@ impl FsService {
                     .hard_delete_all_versions(&self.storage_bucket, &object_key)
                     .await;
                 self.abort_proxy_reservation(
-                    ctx.user_id(),
+                    principal.user_id,
                     upload_id,
                     size_i64,
                     "target_is_dir",
@@ -1259,8 +1373,13 @@ impl FsService {
                     .storage
                     .hard_delete_all_versions(&self.storage_bucket, &object_key)
                     .await;
-                self.abort_proxy_reservation(ctx.user_id(), upload_id, size_i64, "path_conflict")
-                    .await;
+                self.abort_proxy_reservation(
+                    principal.user_id,
+                    upload_id,
+                    size_i64,
+                    "path_conflict",
+                )
+                .await;
                 return Err(AppError::Conflict {
                     code: "path_conflict",
                     message: format!("a file already exists at '{target_path}'"),
@@ -1307,7 +1426,7 @@ impl FsService {
             .bind(&target_path)
             .bind(parent_path.as_deref())
             .bind(&name)
-            .bind(ctx.user_id())
+            .bind(principal.user_id)
             .bind(&self.storage_bucket)
             .bind(&object_key)
             .bind(&version_id)
@@ -1338,7 +1457,7 @@ impl FsService {
             .map_err(|e| map_db_err(e, "link upload_session node_id"))?;
 
         self.quota
-            .commit(&mut tx, ctx.user_id(), node_id, upload_id, size_i64)
+            .commit(&mut tx, principal.user_id, node_id, upload_id, size_i64)
             .await?;
 
         if let Err(err) = tx.commit().await {
@@ -1356,12 +1475,13 @@ impl FsService {
         Ok((row.into_dto()?, overwritten))
     }
 
-    /// Generates an isolated cached download URL (`<= cache_max_object_bytes`) or a direct
-    /// presigned GET URL (`> cache_max_object_bytes`).
+    /// Generates an isolated cached download URL (`<= cache_max_object_bytes`) rooted at
+    /// `download_base_url`, or a direct presigned GET URL (`> cache_max_object_bytes`).
     pub async fn create_download_url(
         &self,
         ctx: &AuthContext,
         req: DownloadUrlRequest,
+        download_base_url: &str,
     ) -> Result<DownloadUrlResponse, AppError> {
         let resolved = self.resolve_download_by_path(ctx, &req.path).await?;
         let ttl = clamp_download_ttl(req.ttl_seconds, self.default_download_ttl);
@@ -1378,8 +1498,10 @@ impl FsService {
         let filename = sanitize_filename(req.filename.as_deref().unwrap_or(&resolved.dto.name));
 
         if resolved.dto.size_bytes <= self.cache.max_object_bytes() as u64 {
-            let ttl_chrono = chrono::Duration::from_std(ttl)
-                .map_err(|_| AppError::internal("download TTL exceeds chrono range"))?;
+            let ttl_chrono = chrono::Duration::try_seconds(
+                i64::try_from(ttl.as_secs()).unwrap_or(MAX_DOWNLOAD_TTL_SECS as i64),
+            )
+            .ok_or_else(|| AppError::internal("download TTL exceeds chrono range"))?;
             let expires_at = Utc::now() + ttl_chrono;
             let params = SignedDownloadParams {
                 node_id: resolved.dto.id.as_uuid(),
@@ -1388,9 +1510,8 @@ impl FsService {
                 disp,
                 filename,
             };
-            let url = self
-                .signer
-                .build_download_url(&self.public_download_base_url, &params);
+            let base = download_base_url.trim_end_matches('/');
+            let url = self.signer.build_download_url(base, &params);
             Ok(DownloadUrlResponse {
                 url,
                 expires_at,
@@ -1403,16 +1524,49 @@ impl FsService {
         }
     }
 
-    /// AuthZ-before-cache gate for `GET /v1/fs/content`.
+    /// AuthZ-before-cache gate for `GET /v1/fs/content` and `POST /v1/fs/download-url`.
     pub async fn resolve_download_by_path(
         &self,
         ctx: &AuthContext,
         raw_path: &str,
     ) -> Result<ResolvedNode, AppError> {
         let path = Self::resolve_path(ctx, raw_path)?;
+
+        if let AuthContext::Anonymous { zone } = ctx {
+            if !anonymous_can_read_file(*zone, &path) {
+                return Err(AppError::unauthorized("authentication required"));
+            }
+            let row: FsNodeRow = sqlx::query_as(
+                r#"
+                SELECT
+                    id, kind, path, parent_path, name, owner_user_id, is_system,
+                    storage_bucket, object_key, storage_version_id, content_type,
+                    size_bytes, etag, checksum_sha256, checksum_verified, checksum_source,
+                    metadata, status, deletion_reason, version, expires_at,
+                    created_at, updated_at, deleted_at
+                FROM fs_nodes
+                WHERE path = $1 AND status = 'active'
+                "#,
+            )
+            .bind(&path)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| map_db_err(e, "resolve file node by path (anonymous)"))?
+            .ok_or_else(|| AppError::not_found(format!("file '{path}' not found")))?;
+
+            if row.kind != "file" {
+                return Err(AppError::not_found(format!("file '{path}' not found")));
+            }
+            let mut resolved = row.into_resolved_file()?;
+            ensure_active_and_unexpired(&resolved)?;
+            resolved.dto = sanitize_node_for_anonymous(resolved.dto);
+            return Ok(resolved);
+        }
+
+        let principal = ctx.require_authenticated()?;
         let rules = self
             .acls
-            .load_rules_for_principal(ctx.user_role(), ctx.user_id())
+            .load_rules_for_principal(principal.role, principal.user_id)
             .await?;
         if !effective_permission_for_ctx(ctx, &path, &rules).can_read() {
             return Err(AppError::Forbidden {
@@ -1542,6 +1696,12 @@ impl FsService {
             .await;
         let _ = tx.commit().await;
     }
+}
+
+fn sanitize_node_for_anonymous(mut dto: FsNodeDto) -> FsNodeDto {
+    dto.owner_user_id = None;
+    dto.metadata = serde_json::json!({});
+    dto
 }
 
 fn ensure_active_and_unexpired(resolved: &ResolvedNode) -> Result<(), AppError> {

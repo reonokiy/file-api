@@ -16,12 +16,14 @@ pub fn user_home_path(handle: &str) -> String {
     format!("/users/{handle}")
 }
 
-/// Ensures the core system directories `/`, `/shared`, and `/users` exist idempotently.
+/// Ensures the core system directories `/`, `/shared`, `/users`, `/public`, and `/internal` exist idempotently.
 pub async fn ensure_system_roots(tx: &mut Transaction<'_, Postgres>) -> Result<(), AppError> {
-    let roots: [(&str, Option<&str>, &str); 3] = [
+    let roots: [(&str, Option<&str>, &str); 5] = [
         ("/", None, "/"),
         ("/shared", Some("/"), "shared"),
         ("/users", Some("/"), "users"),
+        ("/public", Some("/"), "public"),
+        ("/internal", Some("/"), "internal"),
     ];
     for (path, parent_path, name) in roots {
         sqlx::query(
@@ -221,9 +223,9 @@ impl UserService {
         user_id: UserId,
         req: PatchUserRequest,
     ) -> Result<UserDto, AppError> {
-        ctx.require_admin_session()?;
+        let session = ctx.require_admin_session()?;
 
-        if user_id.as_uuid() == ctx.user_id()
+        if user_id.as_uuid() == session.user_id
             && (req.is_active == Some(false) || req.role == Some(Role::Member))
         {
             return Err(AppError::BadRequest {

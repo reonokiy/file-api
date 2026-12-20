@@ -170,6 +170,7 @@ async fn handle_signed(
             filename: &filename,
             same_origin: false,
             is_head,
+            cache_control: "private, max-age=300",
         },
     )
     .await

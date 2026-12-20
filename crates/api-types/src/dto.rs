@@ -1,6 +1,7 @@
 use crate::enums::{
     AclSubjectType, ActorType, ApiKeyEnvironment, AuditOutcome, ChecksumSource, ContentDisposition,
-    DeletionReason, DeliveryMode, JobStatus, NodeKind, NodeStatus, Permission, Role, UploadStatus,
+    DeletionReason, DeliveryMode, JobStatus, NetworkZone, NodeKind, NodeStatus, Permission, Role,
+    UploadStatus,
 };
 use crate::ids::{AclId, ApiKeyId, NodeId, UploadId, UserId};
 use crate::pagination::PageMeta;
@@ -287,6 +288,10 @@ pub struct AuthMeResponse {
     pub reserved_bytes: u64,
     pub file_count: u64,
     pub csrf_token: String,
+    pub network_zone: NetworkZone,
+    pub public_api_base_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub internal_api_base_url: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

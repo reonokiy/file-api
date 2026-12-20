@@ -4,14 +4,14 @@ use crate::error::ApiError;
 use crate::extractors::{AppQuery, RequestMeta, SessionAuth, SessionCsrfAuth};
 use crate::state::{AppState, OIDC_BIND_COOKIE_NAME, SESSION_COOKIE_NAME};
 use api_types::{
-    ActorType, AppError, AuditOutcome, AuthMeResponse, LogoutResponse, OidcConfigResponse,
-    ProblemDetails,
+    ActorType, AppError, AuditOutcome, AuthMeResponse, LogoutResponse, NetworkZone,
+    OidcConfigResponse, ProblemDetails,
 };
 use axum::extract::State;
 use axum::http::header::{LOCATION, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use axum_extra::extract::CookieJar;
 use chrono::Utc;
 use file_api_core::AuditEntry;
@@ -64,12 +64,16 @@ pub async fn oidc_config(State(state): State<AppState>) -> Json<OidcConfigRespon
 )]
 pub async fn oidc_start(
     State(state): State<AppState>,
+    zone_ext: Option<Extension<NetworkZone>>,
     meta: RequestMeta,
     AppQuery(query): AppQuery<OidcStartQuery>,
 ) -> Result<Response, ApiError> {
+    let zone = zone_ext
+        .map(|Extension(z)| z)
+        .unwrap_or(NetworkZone::External);
     let started = state
         .oidc
-        .start_login(query.redirect.as_deref())
+        .start_login(query.redirect.as_deref(), zone)
         .await
         .map_err(|err| ApiError::with_context(err, meta.request_id, Some(meta.instance)))?;
 
@@ -77,7 +81,7 @@ pub async fn oidc_start(
     let bind_cookie = format_oidc_bind_cookie(
         &started.browser_binding,
         started.max_age_secs,
-        state.config.cookie_secure,
+        state.config.cookie_secure_for_zone(zone),
     );
     if let Ok(val) = HeaderValue::from_str(&bind_cookie) {
         headers.append(SET_COOKIE, val);
@@ -102,12 +106,17 @@ pub async fn oidc_start(
 )]
 pub async fn oidc_callback(
     State(state): State<AppState>,
+    zone_ext: Option<Extension<NetworkZone>>,
     meta: RequestMeta,
     request_headers: HeaderMap,
     AppQuery(query): AppQuery<OidcCallbackQuery>,
 ) -> Response {
-    let clear_bind = format_oidc_bind_cookie("", 0, state.config.cookie_secure);
-    let admin_base = state.config.public_admin_base_url.trim_end_matches('/');
+    let zone = zone_ext
+        .map(|Extension(z)| z)
+        .unwrap_or(NetworkZone::External);
+    let cookie_secure = state.config.cookie_secure_for_zone(zone);
+    let clear_bind = format_oidc_bind_cookie("", 0, cookie_secure);
+    let admin_base = state.config.admin_base_url(zone).trim_end_matches('/');
 
     if let Some(idp_error) = query.error.as_deref().filter(|s| !s.is_empty()) {
         tracing::warn!(idp_error, "OIDC IdP returned error on callback");
@@ -129,6 +138,7 @@ pub async fn oidc_callback(
             code,
             state_param,
             browser_binding.as_deref(),
+            zone,
             meta.ip.as_deref(),
             meta.user_agent.as_deref(),
         )
@@ -137,7 +147,7 @@ pub async fn oidc_callback(
         Ok(res) => {
             let max_age_secs = (res.expires_at - Utc::now()).num_seconds().max(0);
             let session_cookie =
-                format_session_cookie(&res.session_token, max_age_secs, state.config.cookie_secure);
+                format_session_cookie(&res.session_token, max_age_secs, cookie_secure);
 
             let _ = state
                 .audit
@@ -222,10 +232,14 @@ pub async fn oidc_callback(
 )]
 pub async fn logout(
     State(state): State<AppState>,
+    zone_ext: Option<Extension<NetworkZone>>,
     SessionCsrfAuth(principal): SessionCsrfAuth,
     meta: RequestMeta,
     request_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    let zone = zone_ext
+        .map(|Extension(z)| z)
+        .unwrap_or(NetworkZone::External);
     let jar = CookieJar::from_headers(&request_headers);
     if let Some(cookie) = jar.get(SESSION_COOKIE_NAME) {
         let _ = state.auth.logout(cookie.value()).await;
@@ -250,10 +264,10 @@ pub async fn logout(
 
     let post_logout = format!(
         "{}/login",
-        state.config.public_admin_base_url.trim_end_matches('/')
+        state.config.admin_base_url(zone).trim_end_matches('/')
     );
     let end_session_url = state.oidc.end_session_url(&post_logout).await;
-    let clear_val = format_session_cookie("", 0, state.config.cookie_secure);
+    let clear_val = format_session_cookie("", 0, state.config.cookie_secure_for_zone(zone));
 
     let mut headers = HeaderMap::new();
     if let Ok(val) = HeaderValue::from_str(&clear_val) {
@@ -278,9 +292,13 @@ pub async fn logout(
 )]
 pub async fn me(
     State(state): State<AppState>,
+    zone_ext: Option<Extension<NetworkZone>>,
     SessionAuth(principal): SessionAuth,
 ) -> Json<AuthMeResponse> {
-    Json(state.auth.me(&principal))
+    let zone = zone_ext
+        .map(|Extension(z)| z)
+        .unwrap_or(NetworkZone::External);
+    Json(state.auth.me(&principal, zone))
 }
 
 fn format_session_cookie(token: &str, max_age_secs: i64, secure: bool) -> String {

@@ -17,7 +17,7 @@ use crate::crypto::{
 };
 use crate::db_err::map_db_err;
 use crate::users::{allocate_unique_handle, ensure_user_home_and_quota};
-use api_types::{AppError, AuthMeResponse, OidcConfigResponse, Role};
+use api_types::{AppError, AuthMeResponse, NetworkZone, OidcConfigResponse, Role};
 use chrono::{DateTime, Utc};
 use jsonwebtoken::jwk::{Jwk, JwkSet};
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
@@ -210,8 +210,12 @@ impl OidcService {
         }
     }
 
-    /// Starts an OIDC Authorization Code + PKCE (`S256`) login attempt.
-    pub async fn start_login(&self, redirect: Option<&str>) -> Result<OidcStartResult, AppError> {
+    /// Starts an OIDC Authorization Code + PKCE (`S256`) login attempt bound to `zone`.
+    pub async fn start_login(
+        &self,
+        redirect: Option<&str>,
+        zone: NetworkZone,
+    ) -> Result<OidcStartResult, AppError> {
         let cfg = self.require_config()?;
         let discovery = self.get_discovery(cfg).await?;
 
@@ -221,6 +225,7 @@ impl OidcService {
         let pkce_verifier = generate_opaque_token(48);
         let pkce_challenge = pkce_s256_challenge(&pkce_verifier);
         let redirect_to = sanitize_login_redirect(redirect);
+        let redirect_uri = cfg.redirect_uri_for_zone(zone);
 
         let state_hash = hmac_sha256(&self.session_pepper, state.as_bytes()).to_vec();
         let binding_hash = hmac_sha256(&self.session_pepper, browser_binding.as_bytes()).to_vec();
@@ -229,9 +234,9 @@ impl OidcService {
         sqlx::query(
             r#"
             INSERT INTO oidc_auth_states (
-                state_hash, browser_binding_hash, nonce, pkce_verifier, redirect_to, expires_at
+                state_hash, browser_binding_hash, nonce, pkce_verifier, redirect_to, redirect_uri, expires_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             "#,
         )
         .bind(&state_hash)
@@ -239,6 +244,7 @@ impl OidcService {
         .bind(&nonce)
         .bind(&pkce_verifier)
         .bind(&redirect_to)
+        .bind(redirect_uri)
         .bind(expires_at)
         .execute(&self.pool)
         .await
@@ -253,7 +259,7 @@ impl OidcService {
             "{}{sep}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
             discovery.authorization_endpoint,
             urlencoding::encode(&cfg.client_id),
-            urlencoding::encode(&cfg.redirect_uri),
+            urlencoding::encode(redirect_uri),
             urlencoding::encode(&cfg.scopes),
             urlencoding::encode(&state),
             urlencoding::encode(&nonce),
@@ -267,13 +273,14 @@ impl OidcService {
         })
     }
 
-    /// Completes the OIDC callback, validates state/binding/PKCE/JWT, provisions or links the user,
+    /// Completes the OIDC callback, validates state/binding/zone/PKCE/JWT, provisions or links the user,
     /// and creates an `HttpOnly` DB-backed session.
     pub async fn complete_callback(
         &self,
         code: &str,
         state: &str,
         browser_binding: Option<&str>,
+        zone: NetworkZone,
         ip: Option<&str>,
         user_agent: Option<&str>,
     ) -> Result<OidcCallbackResult, AppError> {
@@ -292,6 +299,7 @@ impl OidcService {
             nonce: String,
             pkce_verifier: String,
             redirect_to: String,
+            redirect_uri: Option<String>,
         }
 
         let row: StateRow = sqlx::query_as(
@@ -301,7 +309,7 @@ impl OidcService {
             WHERE state_hash = $1
               AND consumed_at IS NULL
               AND expires_at > now()
-            RETURNING browser_binding_hash, nonce, pkce_verifier, redirect_to
+            RETURNING browser_binding_hash, nonce, pkce_verifier, redirect_to, redirect_uri
             "#,
         )
         .bind(&state_hash)
@@ -324,9 +332,24 @@ impl OidcService {
             ));
         }
 
+        let expected_redirect_uri = cfg.redirect_uri_for_zone(zone);
+        if let Some(stored_redirect_uri) = row.redirect_uri.as_deref() {
+            if stored_redirect_uri != expected_redirect_uri {
+                return Err(AppError::unauthorized(
+                    "invalid_oidc_state: OIDC redirect_uri does not match listener zone",
+                ));
+            }
+        }
+
         let discovery = self.get_discovery(cfg).await?;
         let token_resp = self
-            .exchange_code(cfg, &discovery.token_endpoint, code, &row.pkce_verifier)
+            .exchange_code(
+                cfg,
+                &discovery.token_endpoint,
+                code,
+                &row.pkce_verifier,
+                expected_redirect_uri,
+            )
             .await?;
 
         let claims = self
@@ -381,7 +404,7 @@ impl OidcService {
         let user_id = self.resolve_or_provision_user(cfg, &identity).await?;
         let (me, session_token, expires_at) = self
             .auth
-            .create_session_for_user(user_id, ip, user_agent)
+            .create_session_for_user(user_id, zone, ip, user_agent)
             .await?;
 
         Ok(OidcCallbackResult {
@@ -563,11 +586,12 @@ impl OidcService {
         token_endpoint: &str,
         code: &str,
         pkce_verifier: &str,
+        redirect_uri: &str,
     ) -> Result<TokenResponse, AppError> {
         let mut form: Vec<(&str, &str)> = vec![
             ("grant_type", "authorization_code"),
             ("code", code),
-            ("redirect_uri", &cfg.redirect_uri),
+            ("redirect_uri", redirect_uri),
             ("client_id", &cfg.client_id),
             ("code_verifier", pkce_verifier),
         ];
@@ -699,6 +723,15 @@ impl OidcService {
             .begin()
             .await
             .map_err(|e| map_db_err(e, "begin oidc user transaction"))?;
+
+        // Serialize concurrent first-time logins for the same normalized email across replicas.
+        if let Some(email) = identity.email.as_deref() {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(email)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e, "acquire oidc user provisioning lock"))?;
+        }
 
         // 1. Lookup by canonical (oidc_issuer, oidc_subject)
         let by_identity: Option<UserRow> = sqlx::query_as(

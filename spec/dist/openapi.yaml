@@ -747,7 +747,10 @@ paths:
     get:
       tags:
       - fs
-      summary: Download file bytes via same-origin control plane (forces `attachment` + sandbox CSP).
+      summary: |-
+        Download file bytes via same-origin control plane (forces `attachment` + sandbox CSP).
+        Authentication is optional for `/public/...` files on both listeners and for `/internal/...`
+        files on the internal listener.
       operationId: fsGetContent
       parameters:
       - name: path
@@ -794,6 +797,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
       security:
+      - {}
       - apiKeyAuth: []
       - adminSession: []
       x-audience: public
@@ -898,7 +902,10 @@ paths:
     head:
       tags:
       - fs
-      summary: Retrieve headers for file content without body.
+      summary: |-
+        Retrieve headers for file content without body.
+        Authentication is optional for `/public/...` files on both listeners and for `/internal/...`
+        files on the internal listener.
       operationId: fsHeadContent
       parameters:
       - name: path
@@ -941,6 +948,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
       security:
+      - {}
       - apiKeyAuth: []
       - adminSession: []
       x-audience: public
@@ -948,7 +956,10 @@ paths:
     post:
       tags:
       - fs
-      summary: Generate a signed download URL (routed to isolated cache listener `:8081` or direct presigned GET).
+      summary: |-
+        Generate a signed download URL (routed to isolated cache listener `:8081` or direct presigned GET).
+        Authentication is optional for `/public/...` files on both listeners and for `/internal/...`
+        files on the internal listener.
       operationId: fsCreateDownloadUrl
       requestBody:
         content:
@@ -988,6 +999,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
       security:
+      - {}
       - apiKeyAuth: []
       - adminSession: []
       x-audience: public
@@ -995,7 +1007,10 @@ paths:
     get:
       tags:
       - fs
-      summary: List entries in a VFS directory, hiding unreadable siblings while preserving navigable branches.
+      summary: |-
+        List entries in a VFS directory, hiding unreadable siblings while preserving navigable branches.
+        Authentication is optional on the internal listener (`/` reveals only `/internal`, and `/internal`
+        subtrees are browsable anonymously); the external listener requires authentication.
       operationId: fsList
       parameters:
       - name: path
@@ -1048,6 +1063,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
       security:
+      - {}
       - apiKeyAuth: []
       - adminSession: []
       x-audience: public
@@ -1155,7 +1171,10 @@ paths:
     get:
       tags:
       - fs
-      summary: Inspect metadata and strong ETag for a VFS file or directory node.
+      summary: |-
+        Inspect metadata and strong ETag for a VFS file or directory node.
+        Authentication is optional for `/public/...` files on both listeners and for `/internal`
+        dirs/files on the internal listener (anonymous responses redact owner/metadata).
       operationId: fsStat
       parameters:
       - name: path
@@ -1198,6 +1217,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ProblemDetails'
       security:
+      - {}
       - apiKeyAuth: []
       - adminSession: []
       x-audience: public
@@ -1644,6 +1664,8 @@ components:
       - reserved_bytes
       - file_count
       - csrf_token
+      - network_zone
+      - public_api_base_url
       properties:
         csrf_token:
           type: string
@@ -1660,6 +1682,14 @@ components:
         handle:
           type: string
         home_path:
+          type: string
+        internal_api_base_url:
+          type:
+          - string
+          - 'null'
+        network_zone:
+          $ref: '#/components/schemas/NetworkZone'
+        public_api_base_url:
           type: string
         quota_bytes:
           type: integer
@@ -2077,6 +2107,12 @@ components:
           type: boolean
         to_path:
           type: string
+    NetworkZone:
+      type: string
+      description: Network listener zone on which a request was received.
+      enum:
+      - external
+      - internal
     NodeId:
       type: string
       description: Prefixed virtual filesystem node identifier (`node_<uuidv7>`).
