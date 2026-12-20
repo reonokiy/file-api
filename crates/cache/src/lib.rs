@@ -1,6 +1,15 @@
-//! Small-file hybrid cache trait contract and `foyer` backend stub.
-//!
-//! Concrete `foyer::HybridCache` implementation lives in Wave 2.
+//! Small-file hybrid cache (`foyer`), no-op fallback, HTTP safety helpers, and download URL signer.
+
+mod foyer_cache;
+pub mod http;
+pub mod signing;
+
+pub use foyer_cache::{FoyerSmallFileCache, NoopSmallFileCache};
+pub use http::{
+    build_content_disposition, is_safe_inline_mime, parse_range_header, sanitize_filename,
+    RangeResult, HEADER_CSP_SANDBOX, HEADER_REFERRER_POLICY, HEADER_X_CONTENT_TYPE_OPTIONS,
+};
+pub use signing::{DownloadUrlSigner, SignedDownloadParams, SigningError};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -48,7 +57,7 @@ impl CacheKey {
     /// Approximate byte weight of the key itself.
     #[must_use]
     pub fn encoded_len(&self) -> usize {
-        16 + self.version_id.as_deref().map_or(0, str::len)
+        16 + 1 + self.version_id.as_deref().map_or(0, |v| 4 + v.len())
     }
 }
 
@@ -59,6 +68,7 @@ pub struct CacheConfig {
     pub memory_bytes: usize,
     pub disk_bytes: usize,
     pub max_object_bytes: usize,
+    /// Block/region file size for the disk cache engine (far larger than `max_object_bytes` in prod).
     pub file_size_bytes: usize,
     /// Must stay `false` on Docker overlay2 / dev filesystems; set `true` only on ext4/xfs/NVMe.
     pub direct_io: bool,
@@ -100,11 +110,13 @@ impl DownloadGuard {
     }
 }
 
-/// Snapshot of cache hit/miss and backpressure counters.
+/// Snapshot of cache hit/miss, eviction, usage, and backpressure counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CacheStats {
     pub hits: u64,
     pub misses: u64,
+    pub evictions: u64,
+    pub memory_bytes: u64,
     pub inflight_downloads: usize,
     pub max_inflight_downloads: usize,
 }
@@ -136,59 +148,6 @@ pub trait SmallFileCache: Send + Sync {
         CacheStats {
             max_inflight_downloads: 0,
             ..CacheStats::default()
-        }
-    }
-}
-
-/// Placeholder stub for the `foyer::HybridCache` implementation.
-#[derive(Debug, Clone)]
-pub struct FoyerSmallFileCache {
-    config: CacheConfig,
-}
-
-impl FoyerSmallFileCache {
-    /// Creates an unimplemented stub instance for Wave 1 workspace compilation.
-    #[must_use]
-    pub const fn new_stub(config: CacheConfig) -> Self {
-        Self { config }
-    }
-
-    #[must_use]
-    pub const fn config(&self) -> &CacheConfig {
-        &self.config
-    }
-}
-
-#[async_trait]
-impl SmallFileCache for FoyerSmallFileCache {
-    async fn get_or_fetch(
-        &self,
-        _key: CacheKey,
-        fetcher: Box<dyn FnOnce() -> BoxFuture<'static, Result<Bytes, CacheError>> + Send>,
-    ) -> Result<Bytes, CacheError> {
-        fetcher().await
-    }
-
-    async fn remove(&self, _key: &CacheKey) {}
-
-    async fn close(&self) -> Result<(), CacheError> {
-        Ok(())
-    }
-
-    fn acquire_download_permit(&self) -> Result<DownloadGuard, CacheError> {
-        Ok(DownloadGuard::noop())
-    }
-
-    fn max_object_bytes(&self) -> usize {
-        self.config.max_object_bytes
-    }
-
-    fn stats(&self) -> CacheStats {
-        CacheStats {
-            hits: 0,
-            misses: 0,
-            inflight_downloads: 0,
-            max_inflight_downloads: self.config.max_inflight_downloads,
         }
     }
 }

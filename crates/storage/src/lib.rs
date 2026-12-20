@@ -1,10 +1,19 @@
-//! Object storage trait contract and OpenDAL S3 backend stub.
+//! Object storage trait contract, Apache OpenDAL S3 backend, and in-memory test fake.
 //!
-//! Concrete dual-`Operator` (`storage_op` + `presign_op`) implementation lives in Wave 2.
+//! Uses a dual-`Operator` design (`storage_op` on `internal_endpoint` + `presign_op` on
+//! `public_endpoint`) so SigV4 `Host` headers match both server-side and browser-facing URLs.
+
+mod memory;
+mod opendal_store;
+
+pub use memory::MemoryStorage;
+pub use opendal_store::OpenDalStorage;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use futures::{Stream, StreamExt};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::time::Duration;
 use thiserror::Error;
@@ -88,7 +97,7 @@ pub struct ObjectMeta {
     pub last_modified: Option<DateTime<Utc>>,
 }
 
-/// Storage abstraction implemented by Apache OpenDAL `services::S3` and test fakes.
+/// Storage abstraction implemented by Apache OpenDAL `services::S3` and [`MemoryStorage`].
 #[async_trait]
 pub trait ObjectStorage: Send + Sync {
     /// Generates a presigned `PUT` request bound to `content_type` (stripping `Content-Length`).
@@ -146,96 +155,141 @@ pub trait ObjectStorage: Send + Sync {
     async fn health_check(&self, bucket: &str) -> Result<(), StorageError>;
 }
 
-/// Placeholder stub for the Apache OpenDAL `services::S3` dual-Operator backend.
-#[derive(Debug, Clone, Default)]
-pub struct OpenDalStorage {
-    _private: (),
+/// Removes any `Content-Length` header (case-insensitive) from presigned request headers.
+///
+/// Browsers forbid setting `Content-Length` manually via `fetch`.
+pub fn strip_content_length(headers: &mut BTreeMap<String, String>) {
+    headers.retain(|name, _| !name.eq_ignore_ascii_case("content-length"));
 }
 
-impl OpenDalStorage {
-    /// Creates an unimplemented stub instance for Wave 1 workspace compilation.
-    #[must_use]
-    pub const fn new_stub() -> Self {
-        Self { _private: () }
-    }
+/// Computes the lowercase hexadecimal SHA-256 digest of `bytes`.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    hex::encode(digest)
 }
 
-#[async_trait]
-impl ObjectStorage for OpenDalStorage {
-    async fn presign_put(
-        &self,
-        _bucket: &str,
-        _key: &str,
-        _content_type: &str,
-        _ttl: Duration,
-    ) -> Result<PresignedRequest, StorageError> {
-        Err(StorageError::Unsupported(
-            "OpenDalStorage::presign_put is not implemented yet".to_owned(),
-        ))
+/// Validates a logical object key (non-empty, no NUL bytes, no leading `/`, no `..` segment).
+pub fn validate_storage_key(key: &str) -> Result<(), StorageError> {
+    if key.is_empty() {
+        return Err(StorageError::InvalidInput("storage key must not be empty".to_owned()));
+    }
+    if key.contains('\0') {
+        return Err(StorageError::InvalidInput(
+            "storage key must not contain NUL bytes".to_owned(),
+        ));
+    }
+    if key.starts_with('/') {
+        return Err(StorageError::InvalidInput(
+            "storage key must not start with '/'".to_owned(),
+        ));
+    }
+    if key.split('/').any(|seg| seg == "..") {
+        return Err(StorageError::InvalidInput(
+            "storage key must not contain '..' path segments".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a physical S3 bucket name is non-empty and free of whitespace or path separators.
+pub fn validate_bucket_name(bucket: &str) -> Result<(), StorageError> {
+    if bucket.is_empty() || bucket.contains('/') || bucket.chars().any(char::is_whitespace) {
+        return Err(StorageError::InvalidInput(format!(
+            "invalid bucket name: '{bucket}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Collects a byte stream into memory up to `max_bytes` while computing its lowercase SHA-256 hex digest.
+///
+/// Returns [`StorageError::InvalidInput`] as soon as the stream exceeds `max_bytes`.
+pub async fn collect_capped_stream<S, E>(
+    mut stream: S,
+    max_bytes: usize,
+) -> Result<(Bytes, String), StorageError>
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    let mut hasher = Sha256::new();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|err| StorageError::Internal(format!("stream read failed: {err}")))?;
+        let new_len = buf.len().checked_add(chunk.len()).ok_or_else(|| {
+            StorageError::InvalidInput(format!("upload exceeds maximum size of {max_bytes} bytes"))
+        })?;
+        if new_len > max_bytes {
+            return Err(StorageError::InvalidInput(format!(
+                "upload exceeds maximum size of {max_bytes} bytes"
+            )));
+        }
+        hasher.update(&chunk);
+        buf.extend_from_slice(&chunk);
+    }
+    let digest = hex::encode(hasher.finalize());
+    Ok((Bytes::from(buf), digest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::stream;
+
+    #[test]
+    fn strip_content_length_is_case_insensitive_and_preserves_signed_headers() {
+        let mut headers = BTreeMap::new();
+        headers.insert("Content-Length".to_owned(), "42".to_owned());
+        headers.insert("content-length".to_owned(), "42".to_owned());
+        headers.insert("CONTENT-LENGTH".to_owned(), "42".to_owned());
+        headers.insert("content-type".to_owned(), "image/png".to_owned());
+        headers.insert("host".to_owned(), "localhost:9000".to_owned());
+
+        strip_content_length(&mut headers);
+
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers.get("content-type").map(String::as_str), Some("image/png"));
+        assert_eq!(headers.get("host").map(String::as_str), Some("localhost:9000"));
     }
 
-    async fn presign_get(
-        &self,
-        _bucket: &str,
-        _key: &str,
-        _version_id: Option<&str>,
-        _content_disposition: Option<&str>,
-        _ttl: Duration,
-    ) -> Result<PresignedRequest, StorageError> {
-        Err(StorageError::Unsupported(
-            "OpenDalStorage::presign_get is not implemented yet".to_owned(),
-        ))
+    #[test]
+    fn sha256_hex_matches_known_vector() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"hello world"),
+            "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+        );
     }
 
-    async fn stat(
-        &self,
-        _bucket: &str,
-        _key: &str,
-        _version_id: Option<&str>,
-    ) -> Result<ObjectMeta, StorageError> {
-        Err(StorageError::Unsupported(
-            "OpenDalStorage::stat is not implemented yet".to_owned(),
-        ))
+    #[test]
+    fn validate_storage_key_rejects_traversal_and_empty() {
+        assert!(validate_storage_key("").is_err());
+        assert!(validate_storage_key("/leading").is_err());
+        assert!(validate_storage_key("a/../b").is_err());
+        assert!(validate_storage_key("a\0b").is_err());
+        assert!(validate_storage_key("staging/proj/upload").is_ok());
+        assert!(validate_storage_key("foo..bar").is_ok());
     }
 
-    async fn copy(&self, _bucket: &str, _src_key: &str, _dst_key: &str) -> Result<(), StorageError> {
-        Err(StorageError::Unsupported(
-            "OpenDalStorage::copy is not implemented yet".to_owned(),
-        ))
-    }
+    #[tokio::test]
+    async fn collect_capped_stream_hashes_and_enforces_limit() {
+        let ok_stream = stream::iter([
+            Ok::<Bytes, &str>(Bytes::from_static(b"hello ")),
+            Ok::<Bytes, &str>(Bytes::from_static(b"world")),
+        ]);
+        let (bytes, hash) = collect_capped_stream(ok_stream, 11).await.unwrap();
+        assert_eq!(bytes, Bytes::from_static(b"hello world"));
+        assert_eq!(hash, sha256_hex(b"hello world"));
 
-    async fn put_bytes(
-        &self,
-        _bucket: &str,
-        _key: &str,
-        _content_type: &str,
-        _data: Bytes,
-    ) -> Result<ObjectMeta, StorageError> {
-        Err(StorageError::Unsupported(
-            "OpenDalStorage::put_bytes is not implemented yet".to_owned(),
-        ))
-    }
-
-    async fn read_bytes(
-        &self,
-        _bucket: &str,
-        _key: &str,
-        _version_id: Option<&str>,
-    ) -> Result<Bytes, StorageError> {
-        Err(StorageError::Unsupported(
-            "OpenDalStorage::read_bytes is not implemented yet".to_owned(),
-        ))
-    }
-
-    async fn hard_delete_all_versions(&self, _bucket: &str, _key: &str) -> Result<u64, StorageError> {
-        Err(StorageError::Unsupported(
-            "OpenDalStorage::hard_delete_all_versions is not implemented yet".to_owned(),
-        ))
-    }
-
-    async fn health_check(&self, _bucket: &str) -> Result<(), StorageError> {
-        Err(StorageError::Unsupported(
-            "OpenDalStorage::health_check is not implemented yet".to_owned(),
-        ))
+        let too_big = stream::iter([
+            Ok::<Bytes, &str>(Bytes::from_static(b"12345")),
+            Ok::<Bytes, &str>(Bytes::from_static(b"67890")),
+        ]);
+        let err = collect_capped_stream(too_big, 9).await.unwrap_err();
+        assert!(matches!(err, StorageError::InvalidInput(_)));
     }
 }
