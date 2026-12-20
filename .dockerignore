@@ -1,0 +1,12 @@
+.git
+.github
+target
+admin-ui/node_modules
+admin-ui/dist
+admin-ui/.vite
+cache_data
+.env
+.env.*
+*.log
+.DS_Store
+spec/dist/*.tmp
